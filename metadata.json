@@ -1,0 +1,6 @@
+{
+  "name": "Makadon",
+  "description": "Local-first cloud messenger (v0.2.0) powered by Room, Cloud Firestore, and Google Sign-In with direct chats, groups, offline outbox queue, and read receipts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

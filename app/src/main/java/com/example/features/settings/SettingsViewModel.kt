@@ -1,0 +1,87 @@
+package com.example.features.settings
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.core.common.extractFirestoreRootError
+import com.example.core.datastore.ThemePreferences
+import com.example.data.repository.UserRepository
+import com.example.domain.model.PrivateUser
+import com.example.ui.theme.ThemeMode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+
+class SettingsViewModel(
+    private val userRepository: UserRepository,
+    private val themePreferences: ThemePreferences,
+    currentUserId: String,
+) : ViewModel() {
+
+    val themeMode: StateFlow<ThemeMode> = themePreferences.themeMode
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), ThemeMode.SYSTEM)
+
+    val compactBubbles: StateFlow<Boolean> = themePreferences.compactBubbles
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), false)
+
+    private val _privateUser = MutableStateFlow<PrivateUser?>(null)
+    val privateUser: StateFlow<PrivateUser?> = _privateUser.asStateFlow()
+
+    private val _feedback = MutableStateFlow<String?>(null)
+    val feedback: StateFlow<String?> = _feedback.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            userRepository.observePrivateUser(currentUserId)
+                .catch { error ->
+                    if (extractFirestoreRootError(error) == null && error is CancellationException) throw error
+                }
+                .collect { _privateUser.value = it }
+        }
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        viewModelScope.launch { themePreferences.setThemeMode(mode) }
+    }
+
+    fun setCompactBubbles(compact: Boolean) {
+        viewModelScope.launch { themePreferences.setCompactBubbles(compact) }
+    }
+
+    fun setNotificationsEnabled(enabled: Boolean) {
+        val current = _privateUser.value ?: PrivateUser()
+        updateCloudPrefs(enabled, current.readReceiptsEnabled, current.showOnlineStatus)
+    }
+
+    fun setReadReceiptsEnabled(enabled: Boolean) {
+        val current = _privateUser.value ?: PrivateUser()
+        updateCloudPrefs(current.notificationsEnabled, enabled, current.showOnlineStatus)
+    }
+
+    fun setShowOnlineStatus(enabled: Boolean) {
+        val current = _privateUser.value ?: PrivateUser()
+        updateCloudPrefs(current.notificationsEnabled, current.readReceiptsEnabled, enabled)
+        viewModelScope.launch {
+            userRepository.updatePresence(enabled)
+        }
+    }
+
+    fun clearFeedback() {
+        _feedback.value = null
+    }
+
+    private fun updateCloudPrefs(
+        notifications: Boolean,
+        readReceipts: Boolean,
+        showOnline: Boolean,
+    ) {
+        viewModelScope.launch {
+            userRepository.updatePreferences(notifications, readReceipts, showOnline)
+                .onFailure { _feedback.value = it.localizedMessage ?: "Failed to save preference." }
+        }
+    }
+}

@@ -1,0 +1,207 @@
+{
+  "entities": {
+    "PrivateUser": {
+      "title": "PrivateUser",
+      "description": "Owner-only private user account metadata and preferences.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of the owner." },
+        "email": { "type": "string", "description": "Private authenticated email address." },
+        "notificationsEnabled": { "type": "boolean", "description": "Whether push/local message notifications are enabled." },
+        "readReceiptsEnabled": { "type": "boolean", "description": "Whether read receipts are sent to peers." },
+        "showOnlineStatus": { "type": "boolean", "description": "Whether online presence is shared publicly." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set on creation via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp updated via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "notificationsEnabled", "readReceiptsEnabled", "showOnlineStatus", "createdAt", "updatedAt"]
+    },
+    "ContactEntry": {
+      "title": "ContactEntry",
+      "description": "A user's saved contact entry.",
+      "type": "object",
+      "properties": {
+        "peerId": { "type": "string", "description": "UID of the saved contact." },
+        "displayName": { "type": "string", "description": "Display name snapshot of the contact." },
+        "username": { "type": "string", "description": "Unique handle of the contact." },
+        "photoUrl": { "type": "string", "description": "Optional profile photo URL." },
+        "addedAt": { "type": "string", "format": "date-time", "description": "Server timestamp when contact was added." }
+      },
+      "required": ["peerId", "displayName", "username", "addedAt"]
+    },
+    "PublicProfile": {
+      "title": "PublicProfile",
+      "description": "PII-free searchable public profile for contacts and messaging.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID." },
+        "username": { "type": "string", "description": "Unique user handle." },
+        "usernameLower": { "type": "string", "description": "Lowercase username for prefix search." },
+        "displayName": { "type": "string", "description": "Public display name." },
+        "displayNameLower": { "type": "string", "description": "Lowercase display name for prefix search." },
+        "bio": { "type": "string", "description": "Short user biography." },
+        "photoUrl": { "type": "string", "description": "Optional profile photo URL." },
+        "online": { "type": "boolean", "description": "Current online indicator." },
+        "discoverable": { "type": "boolean", "description": "Whether the user appears in search queries." },
+        "lastSeen": { "type": "string", "format": "date-time", "description": "Server timestamp of last activity." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp of profile creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp of last profile update." }
+      },
+      "required": ["userId", "username", "usernameLower", "displayName", "displayNameLower", "online", "discoverable", "lastSeen", "createdAt", "updatedAt"]
+    },
+    "Chat": {
+      "title": "Chat",
+      "description": "One-to-one conversation document keyed by sorted UID pair.",
+      "type": "object",
+      "properties": {
+        "participantIds": { "type": "array", "description": "Sorted list of exactly 2 participant UIDs." },
+        "createdBy": { "type": "string", "description": "UID of the user who created the chat." },
+        "lastMessageId": { "type": "string", "description": "Optional document ID of the latest message." },
+        "lastMessageText": { "type": "string", "description": "Optional preview text of the latest message." },
+        "lastMessageSenderId": { "type": "string", "description": "Optional UID of the sender of the latest message." },
+        "lastMessageType": { "type": "string", "enum": ["TEXT", "IMAGE", "FILE"], "description": "Type of the latest message." },
+        "lastMessageStatus": { "type": "string", "enum": ["SENT", "DELIVERED", "READ"], "description": "Delivery state of the latest message." },
+        "lastMessageAt": { "type": "string", "format": "date-time", "description": "Server timestamp of the latest message." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp when chat was created." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp when chat metadata last changed." }
+      },
+      "required": ["participantIds", "createdBy", "createdAt", "updatedAt"]
+    },
+    "Message": {
+      "title": "Message",
+      "description": "Individual message inside a one-to-one chat.",
+      "type": "object",
+      "properties": {
+        "chatId": { "type": "string", "description": "Parent chat document ID." },
+        "participantIds": { "type": "array", "description": "Denormalized sorted list of the 2 participant UIDs." },
+        "senderId": { "type": "string", "description": "UID of the message sender." },
+        "receiverId": { "type": "string", "description": "UID of the message recipient." },
+        "text": { "type": "string", "description": "Message text content or caption." },
+        "messageType": { "type": "string", "enum": ["TEXT", "IMAGE", "FILE"], "description": "Payload type." },
+        "status": { "type": "string", "enum": ["SENT", "DELIVERED", "READ"], "description": "Server-persisted delivery status." },
+        "edited": { "type": "boolean", "description": "Whether the sender edited this message." },
+        "deleted": { "type": "boolean", "description": "Whether the sender deleted this message." },
+        "attachmentName": { "type": "string", "description": "Optional display filename for attachments." },
+        "attachmentMimeType": { "type": "string", "description": "Optional MIME type for attachments." },
+        "attachmentSizeBytes": { "type": "integer", "description": "Optional byte size of attachment." },
+        "attachmentUrl": { "type": "string", "description": "Optional Firebase Storage or HTTPS download URL." },
+        "attachmentThumbBase64": { "type": "string", "description": "Optional compact Base64 JPEG thumbnail preview." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp set on send." },
+        "deliveredAt": { "type": "string", "format": "date-time", "description": "Optional server timestamp set on delivery." },
+        "readAt": { "type": "string", "format": "date-time", "description": "Optional server timestamp set when read." },
+        "editedAt": { "type": "string", "format": "date-time", "description": "Optional server timestamp set on edit." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp of latest state mutation." }
+      },
+      "required": ["chatId", "participantIds", "senderId", "receiverId", "text", "messageType", "status", "edited", "deleted", "createdAt", "updatedAt"]
+    },
+    "Group": {
+      "title": "Group",
+      "description": "Multi-user group chat with admin and member roles.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "description": "Group display name." },
+        "description": { "type": "string", "description": "Optional group description." },
+        "avatarUrl": { "type": "string", "description": "Optional group avatar URL." },
+        "avatarThumbBase64": { "type": "string", "description": "Optional compact JPEG group avatar preview." },
+        "createdBy": { "type": "string", "description": "UID of group creator." },
+        "adminIds": { "type": "array", "description": "Bounded list (1..20) of admin UIDs." },
+        "memberIds": { "type": "array", "description": "Bounded list (1..50) of member UIDs." },
+        "lastMessageId": { "type": "string" },
+        "lastMessageText": { "type": "string" },
+        "lastMessageSenderId": { "type": "string" },
+        "lastMessageSenderName": { "type": "string" },
+        "lastMessageType": { "type": "string", "enum": ["TEXT", "IMAGE", "FILE"] },
+        "lastMessageStatus": { "type": "string", "enum": ["SENT", "DELIVERED", "READ"] },
+        "lastMessageAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "createdBy", "adminIds", "memberIds", "createdAt", "updatedAt"]
+    },
+    "GroupMessage": {
+      "title": "GroupMessage",
+      "description": "Message inside a group chat with author metadata.",
+      "type": "object",
+      "properties": {
+        "groupId": { "type": "string" },
+        "memberIds": { "type": "array" },
+        "senderId": { "type": "string" },
+        "senderName": { "type": "string" },
+        "senderPhotoUrl": { "type": "string" },
+        "text": { "type": "string" },
+        "messageType": { "type": "string", "enum": ["TEXT", "IMAGE", "FILE"] },
+        "status": { "type": "string", "enum": ["SENT", "DELIVERED", "READ"] },
+        "edited": { "type": "boolean" },
+        "deleted": { "type": "boolean" },
+        "attachmentName": { "type": "string" },
+        "attachmentMimeType": { "type": "string" },
+        "attachmentSizeBytes": { "type": "integer" },
+        "attachmentUrl": { "type": "string" },
+        "attachmentThumbBase64": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "editedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["groupId", "memberIds", "senderId", "senderName", "text", "messageType", "status", "edited", "deleted", "createdAt", "updatedAt"]
+    },
+    "UserConversation": {
+      "title": "UserConversation",
+      "description": "Per-user inbox summary entry for a direct or group conversation.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "UID of the inbox owner." },
+        "chatType": { "type": "string", "enum": ["DIRECT", "GROUP"], "description": "Conversation type." },
+        "peerId": { "type": "string", "description": "UID of peer (DIRECT) or groupId (GROUP)." },
+        "peerDisplayName": { "type": "string", "description": "Cached display name or group title." },
+        "peerUsername": { "type": "string", "description": "Cached username or 'group'." },
+        "peerPhotoUrl": { "type": "string", "description": "Optional cached photo URL." },
+        "avatarThumbBase64": { "type": "string", "description": "Optional compact group avatar preview." },
+        "memberCount": { "type": "integer", "description": "Optional member count for groups." },
+        "lastMessageText": { "type": "string", "description": "Optional preview text of latest message." },
+        "lastMessageSenderId": { "type": "string", "description": "Optional UID of latest message sender." },
+        "lastMessageSenderName": { "type": "string", "description": "Optional author name for group previews." },
+        "lastMessageType": { "type": "string", "enum": ["TEXT", "IMAGE", "FILE"], "description": "Type of latest message." },
+        "lastMessageStatus": { "type": "string", "enum": ["SENT", "DELIVERED", "READ"], "description": "Status of latest message." },
+        "lastMessageAt": { "type": "string", "format": "date-time", "description": "Optional server timestamp of latest message." },
+        "unreadCount": { "type": "integer", "description": "Unread incoming messages count for owner." },
+        "muted": { "type": "boolean", "description": "Whether notifications are muted for this chat." },
+        "pinned": { "type": "boolean", "description": "Whether this chat is pinned to the top." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp of last inbox update." }
+      },
+      "required": ["userId", "peerId", "peerDisplayName", "peerUsername", "unreadCount", "muted", "pinned", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/PrivateUser" },
+      "description": "Private user account data and settings accessible only to the owner."
+    },
+    "/users/{userId}/contacts/{contactId}": {
+      "schema": { "$ref": "#/entities/ContactEntry" },
+      "description": "User's personal saved contacts list."
+    },
+    "/publicProfiles/{userId}": {
+      "schema": { "$ref": "#/entities/PublicProfile" },
+      "description": "PII-free searchable public profiles for contacts and presence."
+    },
+    "/chats/{chatId}": {
+      "schema": { "$ref": "#/entities/Chat" },
+      "description": "Shared one-to-one chat metadata restricted to participants."
+    },
+    "/chats/{chatId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/Message" },
+      "description": "Real-time direct message documents restricted to chat participants."
+    },
+    "/groups/{groupId}": {
+      "schema": { "$ref": "#/entities/Group" },
+      "description": "Group chat metadata with strict admin and member role permissions."
+    },
+    "/groups/{groupId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/GroupMessage" },
+      "description": "Real-time group message documents restricted to group members."
+    },
+    "/userChats/{userId}/conversations/{chatId}": {
+      "schema": { "$ref": "#/entities/UserConversation" },
+      "description": "Per-user conversation list entries for direct and group chats."
+    }
+  }
+}
