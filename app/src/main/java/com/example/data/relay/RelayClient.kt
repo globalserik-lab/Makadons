@@ -1,5 +1,6 @@
 package com.example.data.relay
 
+import android.util.Log
 import com.example.core.datastore.RelayConfig
 import com.example.data.local.OutboxMessageEntity
 import kotlinx.coroutines.Dispatchers
@@ -11,7 +12,11 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
 
 data class RelayHealth(
     val ok: Boolean,
@@ -28,6 +33,12 @@ sealed interface RelaySendResult {
         val duplicateIgnored: Boolean,
     ) : RelaySendResult
 
+    data class Unauthorized(
+        val httpCode: Int,
+        val code: String,
+        val message: String,
+    ) : RelaySendResult
+
     data class Rejected(
         val httpCode: Int,
         val code: String,
@@ -36,6 +47,8 @@ sealed interface RelaySendResult {
 
     data class Unavailable(
         val reason: String,
+        val httpCode: Int? = null,
+        val code: String = "relay_unavailable",
     ) : RelaySendResult
 }
 
@@ -67,13 +80,18 @@ sealed interface RelayPollResult {
     ) : RelayPollResult
 
     data class Unauthorized(val reason: String) : RelayPollResult
-    data class Unavailable(val reason: String) : RelayPollResult
+    data class Unavailable(val reason: String, val httpCode: Int? = null) : RelayPollResult
 }
 
 /**
- * HTTPS Relay client for the PythonAnywhere Flask backend (v0.2.1).
- * Uses OkHttp with strict TLS (`https://` enforced by RelayConfig) and bounded timeouts.
- * Does NOT bypass Firebase security: every request attaches a short-lived Firebase ID Token.
+ * HTTPS Relay client for the PythonAnywhere Flask backend (v0.2.2).
+ *
+ * Key guarantees:
+ * - Strict TLS (`https://` enforced by RelayConfig) and bounded timeouts.
+ * - Never masks non-API HTTP 200 responses (e.g. HTML error/login pages) as SENT.
+ * - Separates HTTP 401 (`Unauthorized` -> token refresh + single retry), structured API domain
+ *   rejections (`Rejected` -> mark FAILED without bypassing rules), and transient/proxy failures
+ *   (timeouts, 429, 5xx, HTML 404/400/403, IO errors -> `Unavailable` -> safe Firestore fallback).
  */
 class RelayClient(
     private val httpClient: OkHttpClient = defaultClient(),
@@ -95,6 +113,9 @@ class RelayClient(
                 }
                 val body = resp.body?.string().orEmpty()
                 val json = JSONObject(body)
+                if (!json.has("status")) {
+                    return@withContext Result.failure(IOException("Non-API response from relay health check"))
+                }
                 Result.success(
                     RelayHealth(
                         ok = json.optString("status") == "ok",
@@ -106,6 +127,7 @@ class RelayClient(
                 )
             }
         } catch (e: Exception) {
+            Log.w(TAG, "stage=RELAY_HEALTH code=${e.javaClass.simpleName} url=$baseUrl detail=${e.localizedMessage}")
             Result.failure(e)
         }
     }
@@ -117,7 +139,10 @@ class RelayClient(
     ): RelaySendResult = withContext(Dispatchers.IO) {
         val normalized = RelayConfig.normalizeBaseUrl(baseUrl)
         if (!RelayConfig.isValidHttpsBaseUrl(normalized)) {
-            return@withContext RelaySendResult.Unavailable("Relay URL is not valid HTTPS.")
+            return@withContext RelaySendResult.Unavailable(
+                reason = "Relay URL is not valid HTTPS.",
+                code = "invalid_relay_url",
+            )
         }
         val json = JSONObject().apply {
             put("chatType", item.chatType)
@@ -151,6 +176,7 @@ class RelayClient(
         val req = Request.Builder()
             .url("$normalized/api/v1/messages/send")
             .header("Authorization", "Bearer $idToken")
+            .header("Accept", "application/json")
             .header("Content-Type", "application/json")
             .post(json.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
@@ -160,28 +186,132 @@ class RelayClient(
                 val rawBody = resp.body?.string().orEmpty()
                 if (resp.isSuccessful) {
                     val obj = runCatching { JSONObject(rawBody) }.getOrNull()
+                    if (obj == null || !obj.has("messageId")) {
+                        // Never mask HTML error/login pages returning HTTP 200 as SENT
+                        return@withContext RelaySendResult.Unavailable(
+                            reason = "Relay returned non-API HTTP ${resp.code} response.",
+                            httpCode = resp.code,
+                            code = "invalid_relay_response",
+                        )
+                    }
+                    if (obj.has("ok") && !obj.optBoolean("ok", true)) {
+                        val errCode = obj.optString("error", "relay_error")
+                        val errMsg = obj.optString("message", "Relay returned ok=false")
+                        return@withContext RelaySendResult.Unavailable(
+                            reason = errMsg,
+                            httpCode = resp.code,
+                            code = errCode,
+                        )
+                    }
+                    val echoedId = obj.optString("messageId", "")
+                    if (echoedId != item.messageId) {
+                        return@withContext RelaySendResult.Unavailable(
+                            reason = "Relay echoed mismatched messageId.",
+                            httpCode = resp.code,
+                            code = "message_id_echo_mismatch",
+                        )
+                    }
+                    val serverStatus = obj.optString("serverStatus", "SENT").uppercase()
+                    val safeStatus = if (serverStatus in VALID_SERVER_STATUSES) serverStatus else "SENT"
                     RelaySendResult.Accepted(
-                        messageId = obj?.optString("messageId", item.messageId) ?: item.messageId,
-                        serverStatus = obj?.optString("serverStatus", "SENT") ?: "SENT",
-                        duplicateIgnored = obj?.optBoolean("duplicateIgnored", false) ?: false,
+                        messageId = echoedId,
+                        serverStatus = safeStatus,
+                        duplicateIgnored = obj.optBoolean("duplicateIgnored", false),
                     )
                 } else {
-                    val errObj = runCatching { JSONObject(rawBody) }.getOrNull()
-                    val code = errObj?.optString("error", "http_${resp.code}") ?: "http_${resp.code}"
-                    val message = errObj?.optString("message", "Relay returned HTTP ${resp.code}")
-                        ?: "Relay returned HTTP ${resp.code}"
-                    // Hard auth / permission / validation rejections must NOT fall back to bypass server rules
-                    if (resp.code in setOf(400, 401, 403, 404, 409, 413)) {
-                        RelaySendResult.Rejected(resp.code, code, message)
-                    } else {
-                        // 429, 5xx -> transient relay unavailability -> safe Firestore fallback with same messageId
-                        RelaySendResult.Unavailable(message)
-                    }
+                    classifyErrorResponse(resp.code, rawBody, item)
                 }
             }
+        } catch (e: SocketTimeoutException) {
+            logTransportError(item, "timeout", e)
+            RelaySendResult.Unavailable("Relay request timed out.", code = "timeout")
+        } catch (e: UnknownHostException) {
+            logTransportError(item, "dns_error", e)
+            RelaySendResult.Unavailable("Relay host unreachable.", code = "dns_error")
+        } catch (e: ConnectException) {
+            logTransportError(item, "connect_failed", e)
+            RelaySendResult.Unavailable("Unable to connect to relay.", code = "connect_failed")
+        } catch (e: SSLException) {
+            logTransportError(item, "tls_error", e)
+            RelaySendResult.Unavailable("TLS handshake failed with relay.", code = "tls_error")
         } catch (e: Exception) {
-            RelaySendResult.Unavailable(e.localizedMessage ?: "Relay unreachable")
+            logTransportError(item, e.javaClass.simpleName, e)
+            RelaySendResult.Unavailable(e.localizedMessage ?: "Relay unreachable", code = "network_error")
         }
+    }
+
+    private fun classifyErrorResponse(
+        httpCode: Int,
+        rawBody: String,
+        item: OutboxMessageEntity,
+    ): RelaySendResult {
+        val errObj = runCatching { JSONObject(rawBody) }.getOrNull()
+        val apiCode = errObj?.optString("error", "")?.trim().orEmpty()
+        val message = errObj?.optString("message", "")?.trim().orEmpty()
+            .ifBlank { "Relay returned HTTP $httpCode" }
+
+        // Always treat 408 / 425 / 429 / 5xx as transient unavailability -> safe Firestore fallback
+        if (httpCode in setOf(408, 425, 429) || httpCode >= 500) {
+            val code = apiCode.ifBlank { "http_$httpCode" }
+            Log.w(
+                TAG,
+                "stage=RELAY_SEND chatType=${item.chatType} chatId=${item.chatId} msg=${item.messageId} " +
+                    "code=HTTP_$httpCode:$code outcome=UNAVAILABLE detail=$message"
+            )
+            return RelaySendResult.Unavailable(message, httpCode = httpCode, code = code)
+        }
+
+        // HTTP 401 with structured API error -> allow OfflineSyncEngine to force-refresh ID token once
+        if (httpCode == 401) {
+            val code = apiCode.ifBlank { "http_401" }
+            Log.w(
+                TAG,
+                "stage=RELAY_SEND chatType=${item.chatType} chatId=${item.chatId} msg=${item.messageId} " +
+                    "code=HTTP_401:$code outcome=UNAUTHORIZED detail=$message"
+            )
+            return if (apiCode.isNotEmpty() || errObj != null) {
+                RelaySendResult.Unauthorized(httpCode, code, message)
+            } else {
+                // Non-API proxy 401 -> treat as unavailable relay rather than blaming Firebase auth
+                RelaySendResult.Unavailable(message, httpCode = httpCode, code = "proxy_401")
+            }
+        }
+
+        // Genuine structured API domain rejections MUST mark FAILED (never bypass server access rules)
+        val isDomainRejection = when (httpCode) {
+            400 -> apiCode in VALIDATION_ERROR_CODES
+            403 -> apiCode in AUTHZ_ERROR_CODES
+            404 -> apiCode in NOT_FOUND_ERROR_CODES
+            409 -> apiCode == "message_id_conflict"
+            413 -> true
+            else -> false
+        }
+        if (isDomainRejection) {
+            val code = apiCode.ifBlank { "http_$httpCode" }
+            Log.w(
+                TAG,
+                "stage=RELAY_SEND chatType=${item.chatType} chatId=${item.chatId} msg=${item.messageId} " +
+                    "code=HTTP_$httpCode:$code outcome=REJECTED detail=$message"
+            )
+            return RelaySendResult.Rejected(httpCode, code, message)
+        }
+
+        // Non-API 404/400/403 (e.g., PythonAnywhere HTML page during restart/misconfiguration) -> fallback safely
+        val code = apiCode.ifBlank { "http_$httpCode" }
+        Log.w(
+            TAG,
+            "stage=RELAY_SEND chatType=${item.chatType} chatId=${item.chatId} msg=${item.messageId} " +
+                "code=HTTP_$httpCode:$code outcome=UNAVAILABLE_NON_API detail=$message"
+        )
+        return RelaySendResult.Unavailable(message, httpCode = httpCode, code = code)
+    }
+
+    private fun logTransportError(item: OutboxMessageEntity, code: String, error: Exception) {
+        Log.w(
+            TAG,
+            "stage=RELAY_SEND chatType=${item.chatType} chatId=${item.chatId} msg=${item.messageId} " +
+                "code=$code outcome=UNAVAILABLE detail=${error.localizedMessage}"
+        )
     }
 
     suspend fun pollEvents(
@@ -198,19 +328,23 @@ class RelayClient(
         val req = Request.Builder()
             .url("$normalized/api/v1/events/poll?cursor=$cursor&timeout=$clampedTimeout")
             .header("Authorization", "Bearer $idToken")
+            .header("Accept", "application/json")
             .get()
             .build()
 
         try {
             pollClient.newCall(req).execute().use { resp ->
+                val rawBody = resp.body?.string().orEmpty()
                 if (resp.code == 401 || resp.code == 403) {
                     return@withContext RelayPollResult.Unauthorized("HTTP ${resp.code}")
                 }
                 if (!resp.isSuccessful) {
-                    return@withContext RelayPollResult.Unavailable("HTTP ${resp.code}")
+                    return@withContext RelayPollResult.Unavailable("HTTP ${resp.code}", httpCode = resp.code)
                 }
-                val rawBody = resp.body?.string().orEmpty()
                 val json = JSONObject(rawBody)
+                if (!json.has("events") && !json.has("nextCursor")) {
+                    return@withContext RelayPollResult.Unavailable("Non-API poll response", httpCode = resp.code)
+                }
                 val eventsArray = json.optJSONArray("events") ?: JSONArray()
                 val parsed = mutableListOf<RelayEventDto>()
                 for (i in 0 until eventsArray.length()) {
@@ -250,18 +384,46 @@ class RelayClient(
     }
 
     companion object {
+        private const val TAG = "MakadonSync"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val VALID_SERVER_STATUSES = setOf("SENT", "DELIVERED", "READ")
+
+        private val VALIDATION_ERROR_CODES = setOf(
+            "invalid_json",
+            "invalid_chat_type",
+            "invalid_message_id",
+            "invalid_chat_id",
+            "text_too_long",
+            "empty_message",
+            "invalid_message_type",
+            "invalid_peer_id",
+            "invalid_attachment",
+            "invalid_attachment_size",
+            "attachment_too_large",
+        )
+
+        private val AUTHZ_ERROR_CODES = setOf(
+            "sender_mismatch",
+            "chat_access_denied",
+            "not_group_member",
+            "forbidden",
+        )
+
+        private val NOT_FOUND_ERROR_CODES = setOf(
+            "group_not_found",
+            "message_not_found",
+        )
 
         private fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(15, TimeUnit.SECONDS)
-            .writeTimeout(15, TimeUnit.SECONDS)
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
             .build()
 
         private fun defaultPollClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(28, TimeUnit.SECONDS)
-            .writeTimeout(10, TimeUnit.SECONDS)
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(12, TimeUnit.SECONDS)
             .build()
     }
 }

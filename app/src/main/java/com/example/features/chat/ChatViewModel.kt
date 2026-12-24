@@ -288,9 +288,9 @@ class ChatViewModel(
                 attachment = attachment,
             ).onSuccess {
                 _isSending.value = false
-                // Flush asynchronously so UI stays snappy; OfflineSyncEngine retries when online
+                // Dispatch on engine SupervisorJob scope so leaving ChatScreen never cancels the send
                 if (isOnline.value) {
-                    launch { offlineSyncEngine.flushPendingQueue() }
+                    offlineSyncEngine.requestFlush()
                 }
             }.onFailure { error ->
                 _isSending.value = false
@@ -302,9 +302,7 @@ class ChatViewModel(
     }
 
     fun retryMessage(messageId: String) {
-        viewModelScope.launch {
-            offlineSyncEngine.retryMessage(messageId)
-        }
+        offlineSyncEngine.requestRetry(messageId)
     }
 
     fun deleteMessage(message: ChatMessage) {

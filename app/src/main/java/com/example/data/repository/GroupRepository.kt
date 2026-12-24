@@ -350,101 +350,130 @@ class GroupRepository(
                 return Result.success(Unit)
             }
 
-            val batch = db.batch()
-            batch.set(
-                msgRef,
-                buildMap<String, Any> {
-                    put("groupId", groupId)
-                    put("memberIds", memberIds)
-                    put("senderId", senderUid)
-                    put("senderName", senderName.ifBlank { "Member" }.take(80))
-                    if (senderPhotoUrl.isNotBlank()) put("senderPhotoUrl", senderPhotoUrl.take(1000))
-                    put("text", trimmedText)
-                    put("messageType", messageType.name)
-                    put("status", MessageStatus.SENT.name)
-                    put("edited", false)
-                    put("deleted", false)
-                    if (attachment != null) {
-                        put("attachmentName", attachment.name.take(255))
-                        put("attachmentMimeType", attachment.mimeType.take(128))
-                        put("attachmentSizeBytes", attachment.sizeBytes.coerceIn(0L, 52_428_800L))
-                        if (attachment.thumbnailBase64.isNotBlank() && attachment.thumbnailBase64.length <= 120_000) {
-                            put("attachmentThumbBase64", attachment.thumbnailBase64)
-                        }
+            val senderInboxRef = db.collection("userChats").document(senderUid)
+                .collection("conversations").document(groupId)
+            val senderInboxExists = runCatching { senderInboxRef.get().await().exists() }.getOrDefault(false)
+
+            val messagePayload = buildMap<String, Any> {
+                put("groupId", groupId)
+                put("memberIds", memberIds)
+                put("senderId", senderUid)
+                put("senderName", senderName.ifBlank { "Member" }.take(80))
+                if (senderPhotoUrl.isNotBlank()) put("senderPhotoUrl", senderPhotoUrl.take(1000))
+                put("text", trimmedText)
+                put("messageType", messageType.name)
+                put("status", MessageStatus.SENT.name)
+                put("edited", false)
+                put("deleted", false)
+                if (attachment != null) {
+                    put("attachmentName", attachment.name.take(255))
+                    put("attachmentMimeType", attachment.mimeType.take(128))
+                    put("attachmentSizeBytes", attachment.sizeBytes.coerceIn(0L, 52_428_800L))
+                    if (attachment.thumbnailBase64.isNotBlank() && attachment.thumbnailBase64.length <= 120_000) {
+                        put("attachmentThumbBase64", attachment.thumbnailBase64)
                     }
-                    put("createdAt", FieldValue.serverTimestamp())
-                    put("updatedAt", FieldValue.serverTimestamp())
-                },
-            )
-
-            batch.update(
-                groupRef,
-                mapOf(
-                    "lastMessageId" to messageId,
-                    "lastMessageText" to preview,
-                    "lastMessageSenderId" to senderUid,
-                    "lastMessageSenderName" to senderName.ifBlank { "Member" }.take(80),
-                    "lastMessageType" to messageType.name,
-                    "lastMessageStatus" to MessageStatus.SENT.name,
-                    "lastMessageAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp(),
-                ),
-            )
-
-            memberIds.forEach { memberId ->
-                val inboxRef = db.collection("userChats").document(memberId)
-                    .collection("conversations").document(groupId)
-                val exists = runCatching { inboxRef.get().await().exists() }.getOrDefault(false)
-                if (exists) {
-                    batch.update(
-                        inboxRef,
-                        buildMap<String, Any> {
-                            put("peerDisplayName", groupDoc.title.take(80))
-                            put("memberCount", memberIds.size.toLong())
-                            put("lastMessageText", preview)
-                            put("lastMessageSenderId", senderUid)
-                            put("lastMessageSenderName", senderName.ifBlank { "Member" }.take(80))
-                            put("lastMessageType", messageType.name)
-                            put("lastMessageStatus", MessageStatus.SENT.name)
-                            put("lastMessageAt", FieldValue.serverTimestamp())
-                            if (memberId == senderUid) {
-                                put("unreadCount", 0L)
-                            } else {
-                                put("unreadCount", FieldValue.increment(1L))
-                            }
-                            put("updatedAt", FieldValue.serverTimestamp())
-                        },
-                    )
-                } else {
-                    batch.set(
-                        inboxRef,
-                        buildMap<String, Any> {
-                            put("userId", memberId)
-                            put("chatType", ChatType.GROUP.name)
-                            put("peerId", groupId)
-                            put("peerDisplayName", groupDoc.title.take(80))
-                            put("peerUsername", "group")
-                            if (groupDoc.avatarThumbBase64.isNotBlank()) {
-                                put("avatarThumbBase64", groupDoc.avatarThumbBase64.take(120_000))
-                            }
-                            put("memberCount", memberIds.size.toLong())
-                            put("lastMessageText", preview)
-                            put("lastMessageSenderId", senderUid)
-                            put("lastMessageSenderName", senderName.ifBlank { "Member" }.take(80))
-                            put("lastMessageType", messageType.name)
-                            put("lastMessageStatus", MessageStatus.SENT.name)
-                            put("lastMessageAt", FieldValue.serverTimestamp())
-                            put("unreadCount", if (memberId == senderUid) 0L else 1L)
-                            put("muted", false)
-                            put("pinned", false)
-                            put("updatedAt", FieldValue.serverTimestamp())
-                        },
-                    )
                 }
+                put("createdAt", FieldValue.serverTimestamp())
+                put("updatedAt", FieldValue.serverTimestamp())
             }
 
-            batch.commit().await()
-            Result.success(Unit)
+            // NOTE: Sender cannot read other members' userChats/{memberId}/conversations/{groupId}
+            // due to owner-only privacy rules. Always update() other members' inbox rows using only
+            // rule-allowed fields; if a member deleted their row (NOT_FOUND), switch that member to
+            // set() and retry the atomic batch.
+            val membersToCreate = mutableSetOf<String>()
+            if (!senderInboxExists) {
+                membersToCreate.add(senderUid)
+            }
+
+            val maxAttempts = (memberIds.size.coerceAtMost(5)) + 1
+            var lastError: Exception? = null
+            for (attempt in 0 until maxAttempts) {
+                val batch = db.batch()
+                batch.set(msgRef, messagePayload)
+                batch.update(
+                    groupRef,
+                    mapOf(
+                        "lastMessageId" to messageId,
+                        "lastMessageText" to preview,
+                        "lastMessageSenderId" to senderUid,
+                        "lastMessageSenderName" to senderName.ifBlank { "Member" }.take(80),
+                        "lastMessageType" to messageType.name,
+                        "lastMessageStatus" to MessageStatus.SENT.name,
+                        "lastMessageAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp(),
+                    ),
+                )
+
+                memberIds.forEach { memberId ->
+                    val inboxRef = db.collection("userChats").document(memberId)
+                        .collection("conversations").document(groupId)
+                    if (memberId in membersToCreate) {
+                        batch.set(
+                            inboxRef,
+                            buildMap<String, Any> {
+                                put("userId", memberId)
+                                put("chatType", ChatType.GROUP.name)
+                                put("peerId", groupId)
+                                put("peerDisplayName", groupDoc.title.take(80))
+                                put("peerUsername", "group")
+                                if (groupDoc.avatarThumbBase64.isNotBlank()) {
+                                    put("avatarThumbBase64", groupDoc.avatarThumbBase64.take(120_000))
+                                }
+                                put("memberCount", memberIds.size.toLong())
+                                put("lastMessageText", preview)
+                                put("lastMessageSenderId", senderUid)
+                                put("lastMessageSenderName", senderName.ifBlank { "Member" }.take(80))
+                                put("lastMessageType", messageType.name)
+                                put("lastMessageStatus", MessageStatus.SENT.name)
+                                put("lastMessageAt", FieldValue.serverTimestamp())
+                                put("unreadCount", if (memberId == senderUid) 0L else 1L)
+                                put("muted", false)
+                                put("pinned", false)
+                                put("updatedAt", FieldValue.serverTimestamp())
+                            },
+                        )
+                    } else {
+                        batch.update(
+                            inboxRef,
+                            buildMap<String, Any> {
+                                put("peerDisplayName", groupDoc.title.take(80))
+                                put("memberCount", memberIds.size.toLong())
+                                put("lastMessageText", preview)
+                                put("lastMessageSenderId", senderUid)
+                                put("lastMessageSenderName", senderName.ifBlank { "Member" }.take(80))
+                                put("lastMessageType", messageType.name)
+                                put("lastMessageStatus", MessageStatus.SENT.name)
+                                put("lastMessageAt", FieldValue.serverTimestamp())
+                                if (memberId == senderUid) {
+                                    put("unreadCount", 0L)
+                                } else {
+                                    put("unreadCount", FieldValue.increment(1L))
+                                }
+                                put("updatedAt", FieldValue.serverTimestamp())
+                            },
+                        )
+                    }
+                }
+
+                try {
+                    batch.commit().await()
+                    return Result.success(Unit)
+                } catch (e: com.google.firebase.firestore.FirebaseFirestoreException) {
+                    lastError = e
+                    if (e.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.NOT_FOUND) {
+                        val missingMember = memberIds.firstOrNull { uid ->
+                            uid !in membersToCreate && e.message?.contains("userChats/$uid/conversations/$groupId") == true
+                        }
+                        if (missingMember != null) {
+                            membersToCreate.add(missingMember)
+                            continue
+                        }
+                    }
+                    throw e
+                }
+            }
+            throw (lastError ?: IllegalStateException("Failed to commit group message batch."))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

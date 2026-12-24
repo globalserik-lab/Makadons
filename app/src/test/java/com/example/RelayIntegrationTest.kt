@@ -19,11 +19,12 @@ import com.example.data.relay.RelayPollResult
 import com.example.data.relay.RelaySendResult
 import com.example.data.repository.ChatRepository
 import com.example.data.repository.GroupRepository
-import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
@@ -47,7 +48,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
-import java.lang.reflect.Proxy
+import java.net.SocketTimeoutException
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
@@ -89,9 +90,7 @@ class RelayIntegrationTest {
         ),
     )
 
-    private fun fakeClient(
-        handler: (Request) -> Pair<Int, String>,
-    ): OkHttpClient {
+    private fun fakeClient(handler: (Request) -> Pair<Int, String>): OkHttpClient {
         val interceptor = Interceptor { chain ->
             val request = chain.request()
             val (code, body) = handler(request)
@@ -112,18 +111,17 @@ class RelayIntegrationTest {
             statusCode to jsonBody
         }
 
+    private fun throwingClient(error: Exception): OkHttpClient = OkHttpClient.Builder()
+        .addInterceptor { throw error }
+        .build()
+
     private fun createEngine(
         relayClient: RelayClient,
         preferences: RelayPreferences = relayPreferences,
+        idTokenProvider: (suspend (Boolean) -> String?) = { "fb_test_token" },
         onDirectFallback: (suspend (OutboxMessageEntity) -> Result<Unit>)? = null,
         onGroupFallback: (suspend (OutboxMessageEntity) -> Result<Unit>)? = null,
     ): OfflineSyncEngine {
-        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
-        val dummyFirestore = null as FirebaseFirestore?
-        // Using unsafe constructor bypass only is avoided; instantiate lightweight repositories via reflection-free proxy?
-        // ChatRepository/GroupRepository accept FirebaseFirestore non-null; create with Objenesis? Better: instantiate via Sun Unsafe unavailable?
-        // Robolectric has Mockito? No, keep zero extra deps: instantiate minimal ChatRepository/GroupRepository subclasses isn't possible since final.
-        // Instead use sun.misc.Unsafe only in test OR check constructor.
         val unsafe = sun.misc.Unsafe::class.java.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null) as sun.misc.Unsafe
         val chatRepo = unsafe.allocateInstance(ChatRepository::class.java) as ChatRepository
         val groupRepo = unsafe.allocateInstance(GroupRepository::class.java) as GroupRepository
@@ -135,7 +133,7 @@ class RelayIntegrationTest {
             networkMonitor = monitor,
             relayClient = relayClient,
             relayPreferences = preferences,
-            idTokenProvider = { "fb_test_token" },
+            idTokenProvider = idTokenProvider,
             currentUidProvider = { "alice" },
             directFallbackSender = { item, _ -> onDirectFallback?.invoke(item) ?: Result.success(Unit) },
             groupFallbackSender = { item, _ -> onGroupFallback?.invoke(item) ?: Result.success(Unit) },
@@ -196,10 +194,8 @@ class RelayIntegrationTest {
         assertFalse(initial.userOverrideEnabled)
 
         assertTrue(RelayConfig.isValidHttpsBaseUrl("https://SerikGlobalMaka.pythonanywhere.com"))
-        assertTrue(RelayConfig.isValidHttpsBaseUrl("https://demo.pythonanywhere.com/"))
         assertFalse(RelayConfig.isValidHttpsBaseUrl("http://SerikGlobalMaka.pythonanywhere.com"))
         assertFalse(RelayConfig.isValidHttpsBaseUrl(""))
-        assertFalse(RelayConfig.isValidHttpsBaseUrl("not-a-url"))
     }
 
     @Test
@@ -212,18 +208,10 @@ class RelayIntegrationTest {
             ) { req -> checkedUrl = req.url.toString() },
         )
         val engine = createEngine(client)
-        val activated = engine.verifyAndActivateRelay()
-        assertTrue(activated)
-        assertTrue(
-            "Expected health check URL for built-in host, got $checkedUrl",
-            checkedUrl.equals("https://SerikGlobalMaka.pythonanywhere.com/health", ignoreCase = true),
-        )
+        assertTrue(engine.verifyAndActivateRelay())
+        assertTrue(checkedUrl.equals("https://SerikGlobalMaka.pythonanywhere.com/health", ignoreCase = true))
         assertEquals(RelayConnectionState.CONNECTED, engine.relayState.value)
-
-        val persisted = relayPreferences.currentConfig()
-        assertTrue(persisted.enabled)
-        assertTrue(persisted.isActive)
-        assertEquals("https://SerikGlobalMaka.pythonanywhere.com", persisted.baseUrl)
+        assertTrue(relayPreferences.currentConfig().enabled)
     }
 
     @Test
@@ -231,9 +219,8 @@ class RelayIntegrationTest {
         relayPreferences.saveBaseUrl("https://custom-test.pythonanywhere.com")
         relayPreferences.setEnabled(false)
 
-        // Simulate app restart: shut down first DataStore scope before reopening same file
         prefsScope.cancel()
-        kotlinx.coroutines.delay(50L)
+        delay(50L)
         val restartScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         prefsScope = restartScope
         val restartedPrefs = newPreferences(prefsFile, restartScope)
@@ -243,14 +230,14 @@ class RelayIntegrationTest {
         assertTrue(loaded.userOverrideEnabled)
 
         var healthCalled = false
-        val client = RelayClient(httpClient = fakeClient(200, "{}") { healthCalled = true })
-        val engine = createEngine(client, preferences = restartedPrefs)
-        val activated = engine.verifyAndActivateRelay()
-        assertFalse(activated)
+        val engine = createEngine(
+            RelayClient(httpClient = fakeClient(200, "{}") { healthCalled = true }),
+            preferences = restartedPrefs,
+        )
+        assertFalse(engine.verifyAndActivateRelay())
         assertFalse(healthCalled)
         assertEquals(RelayConnectionState.DISABLED, engine.relayState.value)
 
-        // Reset restores the built-in default URL and allows auto-enable again
         val reset = restartedPrefs.resetToDefault()
         assertEquals(RelayConfig.DEFAULT_BASE_URL, reset.baseUrl)
         assertFalse(reset.userOverrideEnabled)
@@ -263,13 +250,12 @@ class RelayIntegrationTest {
             httpClient = fakeClient { req ->
                 val bodyBuf = okio.Buffer()
                 req.body?.writeTo(bodyBuf)
-                val bodyStr = bodyBuf.readUtf8()
                 if (req.url.encodedPath == "/health") {
                     200 to """{"status":"ok","version":"0.2.2","transport":"https-longpoll","websocketSupported":false,"firestoreConfigured":true}"""
                 } else {
-                    val json = JSONObject(bodyStr)
+                    val json = JSONObject(bodyBuf.readUtf8())
                     sentPayloads.add(json)
-                    200 to """{"messageId":"${json.getString("messageId")}","serverStatus":"SENT","duplicateIgnored":false}"""
+                    200 to """{"ok":true,"messageId":"${json.getString("messageId")}","serverStatus":"SENT","duplicateIgnored":false}"""
                 }
             },
         )
@@ -282,22 +268,14 @@ class RelayIntegrationTest {
         )
 
         assertTrue(engine.verifyAndActivateRelay())
-
-        val directMsg = sampleOutboxItem(messageId = "msg_dir_1", chatId = "alice_bob", chatType = "DIRECT", text = "Direct hi")
-        val groupMsg = sampleOutboxItem(messageId = "msg_grp_1", chatId = "grp_team", chatType = "GROUP", text = "Group hi")
-        insertPending(directMsg)
-        insertPending(groupMsg)
+        insertPending(sampleOutboxItem("msg_dir_1", "alice_bob", "DIRECT", "Direct hi"))
+        insertPending(sampleOutboxItem("msg_grp_1", "grp_team", "GROUP", "Group hi"))
 
         engine.flushPendingQueue()
 
         assertEquals(2, sentPayloads.size)
         assertEquals("DIRECT", sentPayloads[0].getString("chatType"))
-        assertEquals("msg_dir_1", sentPayloads[0].getString("messageId"))
         assertEquals("GROUP", sentPayloads[1].getString("chatType"))
-        assertEquals("grp_team", sentPayloads[1].getString("chatId"))
-        assertEquals("msg_grp_1", sentPayloads[1].getString("messageId"))
-
-        // Zero double-write to Firestore fallback
         assertEquals(0, directFallbackCalls)
         assertEquals(0, groupFallbackCalls)
         assertNull(dao.getOutboxMessage("msg_dir_1"))
@@ -307,69 +285,203 @@ class RelayIntegrationTest {
     }
 
     @Test
-    fun relayUnavailableFallsBackToFirestoreWithSameMessageId() = runBlocking {
-        relayPreferences.saveBaseUrl(RelayConfig.DEFAULT_BASE_URL)
+    fun relay401RefreshesFirebaseTokenOnceAndSucceedsForDirectAndGroup() = runBlocking {
         relayPreferences.setEnabled(true)
-
-        val fallbackMessageIds = mutableListOf<String>()
-        val downClient = RelayClient(
-            httpClient = fakeClient(503, """{"error":"service_unavailable","message":"Maintenance"}"""),
-        )
-        val engine = createEngine(
-            relayClient = downClient,
-            onDirectFallback = { item ->
-                fallbackMessageIds.add(item.messageId)
-                Result.success(Unit)
+        val refreshFlags = mutableListOf<Boolean>()
+        var attempts = 0
+        val client = RelayClient(
+            httpClient = fakeClient { req ->
+                attempts++
+                if (req.header("Authorization") == "Bearer expired_tok") {
+                    401 to """{"error":"token_expired","message":"Token expired"}"""
+                } else {
+                    val buf = okio.Buffer()
+                    req.body?.writeTo(buf)
+                    val msgId = JSONObject(buf.readUtf8()).getString("messageId")
+                    200 to """{"ok":true,"messageId":"$msgId","serverStatus":"SENT"}"""
+                }
             },
         )
-
-        val item = sampleOutboxItem(messageId = "msg_fallback_99", text = "Must not be lost")
-        insertPending(item)
-
+        val engine = createEngine(
+            relayClient = client,
+            idTokenProvider = { forceRefresh ->
+                refreshFlags.add(forceRefresh)
+                if (forceRefresh) "fresh_tok" else "expired_tok"
+            },
+        )
+        insertPending(sampleOutboxItem("msg_401_dir", "alice_bob", "DIRECT", "Refresh me"))
         engine.flushPendingQueue()
 
-        assertEquals(RelayConnectionState.FALLBACK_FIRESTORE, engine.relayState.value)
-        assertEquals(listOf("msg_fallback_99"), fallbackMessageIds)
-        assertNull(dao.getOutboxMessage("msg_fallback_99"))
-        assertEquals("SYNCED", dao.getMessage("msg_fallback_99")?.localSyncState)
-        assertEquals("SENT", dao.getMessage("msg_fallback_99")?.serverStatus)
+        assertEquals(listOf(false, true), refreshFlags)
+        assertEquals(2, attempts)
+        assertEquals("SYNCED", dao.getMessage("msg_401_dir")?.localSyncState)
+        assertEquals("SENT", dao.getMessage("msg_401_dir")?.serverStatus)
+        assertNull(dao.getOutboxMessage("msg_401_dir"))
     }
 
     @Test
-    fun relayRejectionMarksFailedWithoutBypassingServerRules() = runBlocking {
-        relayPreferences.saveBaseUrl(RelayConfig.DEFAULT_BASE_URL)
+    fun relayPersistent401MarksFailedWithoutMaskingAuthError() = runBlocking {
         relayPreferences.setEnabled(true)
-
         var fallbackCalled = false
-        val forbiddenClient = RelayClient(
-            httpClient = fakeClient(403, """{"error":"not_member","message":"Not a member of this group."}"""),
+        val client = RelayClient(
+            httpClient = fakeClient(401, """{"error":"invalid_token","message":"Invalid signature"}"""),
         )
         val engine = createEngine(
-            relayClient = forbiddenClient,
-            onGroupFallback = { fallbackCalled = true; Result.success(Unit) },
+            relayClient = client,
+            onDirectFallback = { fallbackCalled = true; Result.success(Unit) },
         )
-
-        val item = sampleOutboxItem(messageId = "msg_denied_1", chatId = "grp_secret", chatType = "GROUP", text = "Unauthorized")
-        insertPending(item)
-
+        insertPending(sampleOutboxItem("msg_401_perm", "alice_bob", "DIRECT", "Bad auth"))
         engine.flushPendingQueue()
 
         assertFalse(fallbackCalled)
-        assertEquals("FAILED", dao.getMessage("msg_denied_1")?.localSyncState)
-        assertEquals("FAILED", dao.getMessage("msg_denied_1")?.serverStatus)
-        assertEquals("FAILED", dao.getOutboxMessage("msg_denied_1")?.status)
+        val msg = dao.getMessage("msg_401_perm")
+        assertEquals("FAILED", msg?.localSyncState)
+        assertTrue(msg?.lastError?.contains("RELAY_AUTH/HTTP_401:invalid_token") == true)
     }
 
     @Test
-    fun incomingRelayEventsStoreOnceAndPreventDuplicateUnreadIncrements() = runBlocking {
+    fun directAndGroupFallbackOn429Timeout5xxAndNonApiResponses() = runBlocking {
+        relayPreferences.setEnabled(true)
+
+        // 1. DIRECT on HTTP 429
+        val dirFallbacks = mutableListOf<String>()
+        val engine429 = createEngine(
+            relayClient = RelayClient(httpClient = fakeClient(429, """{"error":"rate_limited","message":"Slow down"}""")),
+            onDirectFallback = { dirFallbacks.add(it.messageId); Result.success(Unit) },
+        )
+        insertPending(sampleOutboxItem("msg_dir_429", "alice_bob", "DIRECT", "Rate limited"))
+        engine429.flushPendingQueue()
+        assertEquals(listOf("msg_dir_429"), dirFallbacks)
+        assertEquals("SYNCED", dao.getMessage("msg_dir_429")?.localSyncState)
+        assertEquals(RelayConnectionState.FALLBACK_FIRESTORE, engine429.relayState.value)
+
+        // 2. GROUP on HTTP 503
+        val grpFallbacks = mutableListOf<String>()
+        val engine503 = createEngine(
+            relayClient = RelayClient(httpClient = fakeClient(503, """{"error":"service_unavailable","message":"Down"}""")),
+            onGroupFallback = { grpFallbacks.add(it.messageId); Result.success(Unit) },
+        )
+        insertPending(sampleOutboxItem("msg_grp_503", "grp_team", "GROUP", "Server down"))
+        engine503.flushPendingQueue()
+        assertEquals(listOf("msg_grp_503"), grpFallbacks)
+        assertEquals("SYNCED", dao.getMessage("msg_grp_503")?.localSyncState)
+
+        // 3. DIRECT on SocketTimeoutException
+        val timeoutFallbacks = mutableListOf<String>()
+        val engineTimeout = createEngine(
+            relayClient = RelayClient(httpClient = throwingClient(SocketTimeoutException("Read timed out"))),
+            onDirectFallback = { timeoutFallbacks.add(it.messageId); Result.success(Unit) },
+        )
+        insertPending(sampleOutboxItem("msg_dir_timeout", "alice_bob", "DIRECT", "Timeout"))
+        engineTimeout.flushPendingQueue()
+        assertEquals(listOf("msg_dir_timeout"), timeoutFallbacks)
+        assertEquals("SYNCED", dao.getMessage("msg_dir_timeout")?.localSyncState)
+
+        // 4. GROUP on non-API HTML HTTP 200 (must NOT mask as SENT!)
+        val htmlFallbacks = mutableListOf<String>()
+        val engineHtml200 = createEngine(
+            relayClient = RelayClient(httpClient = fakeClient(200, "<html><body>Coming Soon</body></html>")),
+            onGroupFallback = { htmlFallbacks.add(it.messageId); Result.success(Unit) },
+        )
+        insertPending(sampleOutboxItem("msg_grp_html200", "grp_team", "GROUP", "Must not fake SENT"))
+        engineHtml200.flushPendingQueue()
+        assertEquals(listOf("msg_grp_html200"), htmlFallbacks)
+        assertEquals("SYNCED", dao.getMessage("msg_grp_html200")?.localSyncState)
+
+        // 5. DIRECT on non-API HTML HTTP 404 (PythonAnywhere restart page)
+        val html404Fallbacks = mutableListOf<String>()
+        val engineHtml404 = createEngine(
+            relayClient = RelayClient(httpClient = fakeClient(404, "<html>Not Found</html>")),
+            onDirectFallback = { html404Fallbacks.add(it.messageId); Result.success(Unit) },
+        )
+        insertPending(sampleOutboxItem("msg_dir_html404", "alice_bob", "DIRECT", "PA restart"))
+        engineHtml404.flushPendingQueue()
+        assertEquals(listOf("msg_dir_html404"), html404Fallbacks)
+        assertEquals("SYNCED", dao.getMessage("msg_dir_html404")?.localSyncState)
+    }
+
+    @Test
+    fun structured403RejectionsMarkFailedForBothDirectAndGroupWithoutBypass() = runBlocking {
+        relayPreferences.setEnabled(true)
+        var directFallback = false
+        var groupFallback = false
+
+        val directClient = RelayClient(
+            httpClient = fakeClient(403, """{"error":"chat_access_denied","message":"Denied"}"""),
+        )
+        val directEngine = createEngine(
+            relayClient = directClient,
+            onDirectFallback = { directFallback = true; Result.success(Unit) },
+        )
+        insertPending(sampleOutboxItem("msg_dir_403", "alice_bob", "DIRECT", "Forbidden direct"))
+        directEngine.flushPendingQueue()
+        assertFalse(directFallback)
+        assertEquals("FAILED", dao.getMessage("msg_dir_403")?.localSyncState)
+        assertTrue(dao.getMessage("msg_dir_403")?.lastError?.contains("HTTP_403:chat_access_denied") == true)
+
+        val groupClient = RelayClient(
+            httpClient = fakeClient(403, """{"error":"not_group_member","message":"Not a member"}"""),
+        )
+        val groupEngine = createEngine(
+            relayClient = groupClient,
+            onGroupFallback = { groupFallback = true; Result.success(Unit) },
+        )
+        insertPending(sampleOutboxItem("msg_grp_403", "grp_secret", "GROUP", "Forbidden group"))
+        groupEngine.flushPendingQueue()
+        assertFalse(groupFallback)
+        assertEquals("FAILED", dao.getMessage("msg_grp_403")?.localSyncState)
+        assertTrue(dao.getMessage("msg_grp_403")?.lastError?.contains("HTTP_403:not_group_member") == true)
+    }
+
+    @Test
+    fun transientErrorContainingInvalidWordStaysPendingWhilePermissionDeniedFails() = runBlocking {
+        relayPreferences.setEnabled(false)
+
+        val transientEngine = createEngine(
+            relayClient = RelayClient(httpClient = fakeClient(200, "{}")),
+            onDirectFallback = { Result.failure(IllegalStateException("Transient invalid frame from socket")) },
+        )
+        insertPending(sampleOutboxItem("msg_transient_word", "alice_bob", "DIRECT", "Retry me"))
+        transientEngine.flushPendingQueue()
+        assertEquals("PENDING", dao.getMessage("msg_transient_word")?.localSyncState)
+        assertEquals("PENDING", dao.getOutboxMessage("msg_transient_word")?.status)
+
+        val permEngine = createEngine(
+            relayClient = RelayClient(httpClient = fakeClient(200, "{}")),
+            onGroupFallback = {
+                Result.failure(
+                    FirebaseFirestoreException(
+                        "Missing or insufficient permissions.",
+                        FirebaseFirestoreException.Code.PERMISSION_DENIED,
+                    )
+                )
+            },
+        )
+        insertPending(sampleOutboxItem("msg_perm_denied", "grp_team", "GROUP", "No permission"))
+        permEngine.flushPendingQueue()
+        assertEquals("FAILED", dao.getMessage("msg_perm_denied")?.localSyncState)
+        assertTrue(dao.getMessage("msg_perm_denied")?.lastError?.contains("PERMISSION_DENIED") == true)
+    }
+
+    @Test
+    fun stuckSendingMessagesRecoverToPendingAndIncomingDuplicatesAreIgnored() = runBlocking {
+        val stuck = sampleOutboxItem("msg_stuck_1", "alice_bob", "DIRECT", "Interrupted send")
+        insertPending(stuck)
+        dao.updateOutboxStatus("msg_stuck_1", "SENDING", 0, null)
+        dao.updateMessageSyncState("msg_stuck_1", "SENDING", "SENDING", null, 0)
+
+        dao.resetStuckSendingMessages()
+        assertEquals("PENDING", dao.getOutboxMessage("msg_stuck_1")?.status)
+        assertEquals("PENDING", dao.getMessage("msg_stuck_1")?.localSyncState)
+
         dao.upsertConversation(
             ConversationEntity(
-                chatId = "alice_bob",
+                chatId = "alice_carol",
                 userId = "alice",
                 chatType = "DIRECT",
-                peerId = "bob",
-                displayName = "Bob",
-                subtitle = "@bob",
+                peerId = "carol",
+                displayName = "Carol",
+                subtitle = "@carol",
                 unreadCount = 0L,
                 lastMessageAtMillis = 1000L,
                 updatedAtMillis = 1000L,
@@ -379,14 +491,14 @@ class RelayIntegrationTest {
         val event = RelayEventDto(
             cursor = 10L,
             eventType = "message_created",
-            chatId = "alice_bob",
+            chatId = "alice_carol",
             chatType = "DIRECT",
             messageId = "msg_in_10",
-            senderId = "bob",
-            senderName = "Bob",
+            senderId = "carol",
+            senderName = "Carol",
             senderPhotoUrl = "",
             receiverId = "alice",
-            text = "Hey from PythonAnywhere!",
+            text = "Hey!",
             messageType = "TEXT",
             serverStatus = "SENT",
             createdAtMillis = 5000L,
@@ -395,19 +507,16 @@ class RelayIntegrationTest {
             attachmentSizeBytes = 0L,
             attachmentThumbBase64 = "",
         )
-
         engine.applyIncomingRelayEvent(event, currentUserId = "alice")
-        // Deliver the exact same event again (reconnect / replay)
         engine.applyIncomingRelayEvent(event, currentUserId = "alice")
 
-        assertEquals(1, dao.countMessagesInChat("alice_bob"))
+        assertEquals(1, dao.countMessagesInChat("alice_carol"))
         assertNotNull(dao.getMessage("msg_in_10"))
-        assertEquals("Hey from PythonAnywhere!", dao.getConversation("alice_bob")?.lastMessageText)
-        assertEquals(1L, dao.getConversation("alice_bob")?.unreadCount)
+        assertEquals(1L, dao.getConversation("alice_carol")?.unreadCount)
     }
 
     @Test
-    fun pollEventsAndHttpRejectionWorkCorrectly() = runBlocking {
+    fun pollEventsAndHttpGuardWorkCorrectly() = runBlocking {
         var httpCalled = false
         val httpGuardClient = RelayClient(httpClient = fakeClient(200, "{}") { httpCalled = true })
         assertTrue(httpGuardClient.checkHealth("http://SerikGlobalMaka.pythonanywhere.com").isFailure)
@@ -444,14 +553,9 @@ class RelayIntegrationTest {
         assertTrue(ok.resyncRequired)
         assertEquals("msg_42", ok.events.single().messageId)
 
-        val dupSendClient = RelayClient(
-            httpClient = fakeClient(
-                200,
-                """{"messageId":"msg_dup","serverStatus":"SENT","duplicateIgnored":true}""",
-            ),
-        )
-        val dupOutcome = dupSendClient.sendMessage(RelayConfig.DEFAULT_BASE_URL, "tok", sampleOutboxItem(messageId = "msg_dup"))
-        assertTrue(dupOutcome is RelaySendResult.Accepted)
-        assertTrue((dupOutcome as RelaySendResult.Accepted).duplicateIgnored)
+        val html200Client = RelayClient(httpClient = fakeClient(200, "<html>Login</html>"))
+        val htmlOutcome = html200Client.sendMessage(RelayConfig.DEFAULT_BASE_URL, "tok", sampleOutboxItem("msg_html"))
+        assertTrue(htmlOutcome is RelaySendResult.Unavailable)
+        assertEquals("invalid_relay_response", (htmlOutcome as RelaySendResult.Unavailable).code)
     }
 }

@@ -173,6 +173,18 @@ interface MakadonDao {
     @Query("UPDATE outbox_messages SET status = :status, retryCount = :retryCount, lastError = :lastError WHERE messageId = :messageId")
     suspend fun updateOutboxStatus(messageId: String, status: String, retryCount: Int, lastError: String?)
 
+    @Query("UPDATE outbox_messages SET status = 'PENDING' WHERE status = 'SENDING'")
+    suspend fun resetStuckOutboxSending(): Int
+
+    @Query("UPDATE messages SET localSyncState = 'PENDING', serverStatus = 'PENDING' WHERE localSyncState = 'SENDING'")
+    suspend fun resetStuckMessagesSending(): Int
+
+    @Transaction
+    suspend fun resetStuckSendingMessages() {
+        resetStuckOutboxSending()
+        resetStuckMessagesSending()
+    }
+
     @Query("DELETE FROM outbox_messages WHERE messageId = :messageId")
     suspend fun removeOutboxMessage(messageId: String)
 }

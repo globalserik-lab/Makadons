@@ -645,8 +645,19 @@ def default_verify_token(id_token: str) -> Dict[str, Any]:
     if fb_auth is None:
         raise RelayError(500, "auth_unavailable", "firebase-admin is not installed on the server.")
     try:
-        return fb_auth.verify_id_token(id_token, check_revoked=False)
-    except Exception:
+        try:
+            return fb_auth.verify_id_token(id_token, check_revoked=False, clock_skew_seconds=10)
+        except TypeError:
+            # Older firebase-admin versions do not accept clock_skew_seconds
+            return fb_auth.verify_id_token(id_token, check_revoked=False)
+    except Exception as exc:
+        exc_name = type(exc).__name__
+        if "CertificateFetch" in exc_name or "Connection" in exc_name or "Timeout" in exc_name:
+            raise RelayError(503, "auth_service_unavailable", "Temporary error verifying Firebase token; please retry.")
+        if "Expired" in exc_name:
+            raise RelayError(401, "token_expired", "Firebase ID token has expired.")
+        if "Revoked" in exc_name:
+            raise RelayError(401, "token_revoked", "Firebase ID token has been revoked.")
         raise RelayError(401, "invalid_token", "Invalid or expired Firebase ID token.")
 
 

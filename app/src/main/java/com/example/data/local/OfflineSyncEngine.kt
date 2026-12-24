@@ -16,6 +16,7 @@ import com.example.domain.model.MessageStatus
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
+import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -31,6 +32,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
+import java.util.concurrent.atomic.AtomicBoolean
 
 enum class RelayConnectionState {
     DISABLED,
@@ -42,18 +44,15 @@ enum class RelayConnectionState {
 /**
  * Durable offline-first outbox processor backed by Room SQLite (v0.2.2).
  *
- * Single-source-of-truth routing:
- * - On fresh installs, seeds the built-in PythonAnywhere HTTPS relay URL and automatically runs
- *   a /health verification check. When healthy & configured, enables the relay automatically
- *   (unless the user explicitly disabled it in Settings).
- * - When PythonAnywhere HTTPS relay is enabled & reachable, Android sends ONLY to the relay
- *   with a verified Firebase ID Token; the relay transactionally writes Firestore and notifies
- *   connected peers (zero double-write).
- * - If the relay rejects a message for auth/permission/validation (400/401/403/404/409/413),
- *   it marks FAILED immediately without bypassing server rules.
- * - If the relay is disabled or unreachable (offline, timeout, 5xx), OfflineSyncEngine falls
- *   back gracefully to direct Firestore write using the exact same deterministic messageId
- *   (idempotency checks prevent duplicates).
+ * Guarantees:
+ * - Never drops concurrent sends: `pendingFlushRequested` re-drains newly queued rows before releasing.
+ * - Never cancels in-flight sends when leaving a chat screen: `requestFlush()` runs on the engine scope.
+ * - Never leaves rows stuck in `SENDING` on cancellation or unexpected exception.
+ * - Refreshes expired Firebase ID Tokens once on relay HTTP 401 before reporting auth failure.
+ * - Falls back cleanly to Firestore with the exact same `messageId` on timeout, 429, 5xx, DNS/TLS,
+ *   or non-API proxy responses (both DIRECT and GROUP chats).
+ * - Never masks genuine server domain rejections (400/403/404/409/413) or `PERMISSION_DENIED`.
+ * - Logs structured diagnostics: `stage`, `chatType`, `chatId`, `messageId`, `code`, `attempt`.
  */
 class OfflineSyncEngine(
     private val dao: MakadonDao,
@@ -63,7 +62,7 @@ class OfflineSyncEngine(
     private val relayClient: RelayClient? = null,
     private val relayPreferences: RelayPreferences? = null,
     private val auth: FirebaseAuth? = null,
-    private val idTokenProvider: (suspend () -> String?)? = null,
+    private val idTokenProvider: (suspend (Boolean) -> String?)? = null,
     private val currentUidProvider: (() -> String?)? = null,
     private val directFallbackSender: (suspend (OutboxMessageEntity, PreparedAttachment?) -> Result<Unit>)? = null,
     private val groupFallbackSender: (suspend (OutboxMessageEntity, PreparedAttachment?) -> Result<Unit>)? = null,
@@ -71,6 +70,7 @@ class OfflineSyncEngine(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val flushMutex = Mutex()
     private val healthCheckMutex = Mutex()
+    private val pendingFlushRequested = AtomicBoolean(false)
     private var started = false
     private var relayLoopStarted = false
 
@@ -86,7 +86,7 @@ class OfflineSyncEngine(
         currentUidProvider?.invoke() ?: resolveAuth()?.currentUser?.uid
 
     private suspend fun resolveIdToken(forceRefresh: Boolean = false): String? {
-        if (idTokenProvider != null) return idTokenProvider.invoke()
+        if (idTokenProvider != null) return idTokenProvider.invoke(forceRefresh)
         val user = resolveAuth()?.currentUser ?: return null
         return runCatching { user.getIdToken(forceRefresh).await().token }.getOrNull()
     }
@@ -96,6 +96,8 @@ class OfflineSyncEngine(
         started = true
         scope.launch {
             relayPreferences?.ensureDefaultSeeded()
+            // Recover any rows left in SENDING from a prior process kill
+            dao.resetStuckSendingMessages()
             networkMonitor.isOnline.collectLatest { online ->
                 if (online) {
                     verifyAndActivateRelay()
@@ -106,14 +108,20 @@ class OfflineSyncEngine(
         startRelayEventLoop()
     }
 
-    /**
-     * Automatically validates the configured relay URL and runs /health.
-     * - Seeds the built-in default URL if missing.
-     * - On new installations (no explicit user override), enables the relay automatically
-     *   if configuration is valid and /health reports ok + firestoreConfigured.
-     * - If the relay is temporarily unreachable, sets FALLBACK_FIRESTORE so messaging
-     *   continues seamlessly via direct Firestore without blocking or losing messages.
-     */
+    /** Fire-and-forget flush running on the engine's SupervisorJob scope (survives screen close). */
+    fun requestFlush() {
+        scope.launch {
+            flushPendingQueue()
+        }
+    }
+
+    /** Fire-and-forget manual retry running on the engine's SupervisorJob scope. */
+    fun requestRetry(messageId: String) {
+        scope.launch {
+            retryMessage(messageId)
+        }
+    }
+
     suspend fun verifyAndActivateRelay(rawOverrideUrl: String? = null): Boolean {
         val client = relayClient ?: return false
         val prefs = relayPreferences ?: return false
@@ -155,6 +163,7 @@ class OfflineSyncEngine(
                         } else {
                             "Online • v${health.version} • $wsNote • Firestore OK"
                         }
+                        Log.i(TAG, "stage=RELAY_HEALTH outcome=OK url=$targetUrl version=${health.version} autoEnabled=$autoEnabled")
                         true
                     } else {
                         val detail = if (!health.firestoreConfigured) {
@@ -164,6 +173,7 @@ class OfflineSyncEngine(
                         }
                         _relayState.value = RelayConnectionState.FALLBACK_FIRESTORE
                         _relayStatusMessage.value = "$detail — using direct Firestore fallback."
+                        Log.w(TAG, "stage=RELAY_HEALTH outcome=DEGRADED url=$targetUrl detail=$detail")
                         false
                     }
                 },
@@ -171,7 +181,7 @@ class OfflineSyncEngine(
                     _relayState.value = RelayConnectionState.FALLBACK_FIRESTORE
                     _relayStatusMessage.value =
                         "Relay unavailable (${error.localizedMessage ?: "Unreachable"}) — using direct Firestore fallback."
-                    Log.w("OfflineSync", "Auto relay health check failed: ${error.localizedMessage}")
+                    Log.w(TAG, "stage=RELAY_HEALTH outcome=UNAVAILABLE url=$targetUrl detail=${error.localizedMessage}")
                     false
                 },
             )
@@ -219,6 +229,7 @@ class OfflineSyncEngine(
             val idToken = resolveIdToken(false)
             if (idToken.isNullOrBlank()) {
                 _relayState.value = RelayConnectionState.FALLBACK_FIRESTORE
+                Log.w(TAG, "stage=RELAY_POLL_AUTH code=missing_token outcome=BACKOFF")
                 delay(backoffMs)
                 backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
                 continue
@@ -239,12 +250,13 @@ class OfflineSyncEngine(
                         applyIncomingRelayEvent(ev, uid)
                     }
                     if (result.resyncRequired) {
-                        Log.i("OfflineSync", "Relay cursor reset — Firestore snapshots will reconcile missed items.")
+                        Log.i(TAG, "stage=RELAY_POLL outcome=RESYNC_REQUIRED nextCursor=$cursor")
                     }
                 }
 
                 is RelayPollResult.Unauthorized -> {
                     _relayState.value = RelayConnectionState.FALLBACK_FIRESTORE
+                    Log.w(TAG, "stage=RELAY_POLL code=UNAUTHORIZED detail=${result.reason}")
                     resolveIdToken(true)
                     delay(backoffMs)
                     backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
@@ -252,7 +264,7 @@ class OfflineSyncEngine(
 
                 is RelayPollResult.Unavailable -> {
                     _relayState.value = RelayConnectionState.FALLBACK_FIRESTORE
-                    Log.w("OfflineSync", "Relay long-poll disconnected: ${result.reason}")
+                    Log.w(TAG, "stage=RELAY_POLL code=${result.httpCode ?: "net"} detail=${result.reason}")
                     delay(backoffMs)
                     backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
                 }
@@ -328,11 +340,15 @@ class OfflineSyncEngine(
     fun observePendingCount(userId: String): Flow<Int> = dao.observePendingOutboxCount(userId)
 
     suspend fun flushPendingQueue() {
+        // Record flush request so concurrent sends inserted during an active flush are never dropped.
+        pendingFlushRequested.set(true)
         if (!flushMutex.tryLock()) return
         try {
-            val queued = dao.getPendingOutboxMessages()
-            for (item in queued) {
-                dispatchSingle(item)
+            while (pendingFlushRequested.getAndSet(false)) {
+                val queued = dao.getPendingOutboxMessages()
+                for (item in queued) {
+                    dispatchSingle(item)
+                }
             }
         } finally {
             flushMutex.unlock()
@@ -347,21 +363,55 @@ class OfflineSyncEngine(
             val latest = dao.getOutboxMessage(messageId) ?: return@withLock
             dispatchSingle(latest)
         }
+        // Drain anything else queued concurrently
+        flushPendingQueue()
     }
 
     private suspend fun dispatchSingle(item: OutboxMessageEntity) {
+        var stage = "OUTBOX_PREP"
         try {
-            dao.updateOutboxStatus(item.messageId, "SENDING", item.retryCount, null)
-            dao.updateMessageSyncState(item.messageId, "SENDING", MessageStatus.SENDING.name, null, item.retryCount)
+            // Re-read in case a Firestore snapshot already confirmed & deleted this row
+            val liveItem = dao.getOutboxMessage(item.messageId) ?: return
+            if (liveItem.status == "SYNCED") return
+
+            dao.updateOutboxStatus(liveItem.messageId, "SENDING", liveItem.retryCount, null)
+            dao.updateMessageSyncState(liveItem.messageId, "SENDING", MessageStatus.SENDING.name, null, liveItem.retryCount)
 
             // 1. Try PythonAnywhere HTTPS relay first when configured & active
+            var usedRelayFallback = false
             val relayConfig = relayPreferences?.currentConfig()
-            val relayOutcome = if (relayClient != null && relayConfig != null && relayConfig.isActive) {
+            val relayOutcome: RelaySendResult? = if (relayClient != null && relayConfig != null && relayConfig.isActive) {
+                stage = "RELAY_AUTH"
                 val idToken = resolveIdToken(false)
                 if (!idToken.isNullOrBlank()) {
-                    relayClient.sendMessage(relayConfig.baseUrl, idToken, item)
+                    stage = "RELAY_SEND"
+                    val firstAttempt = relayClient.sendMessage(relayConfig.baseUrl, idToken, liveItem)
+                    if (firstAttempt is RelaySendResult.Unauthorized) {
+                        // Token may be expired or stale — force refresh ONCE and retry against relay
+                        Log.w(
+                            TAG,
+                            "stage=RELAY_AUTH_REFRESH chatType=${liveItem.chatType} chatId=${liveItem.chatId} " +
+                                "msg=${liveItem.messageId} code=HTTP_${firstAttempt.httpCode}:${firstAttempt.code}"
+                        )
+                        stage = "RELAY_AUTH_RETRY"
+                        val refreshedToken = resolveIdToken(true)
+                        if (!refreshedToken.isNullOrBlank()) {
+                            relayClient.sendMessage(relayConfig.baseUrl, refreshedToken, liveItem)
+                        } else {
+                            firstAttempt
+                        }
+                    } else {
+                        firstAttempt
+                    }
                 } else {
-                    RelaySendResult.Unavailable("Missing Firebase ID token for relay.")
+                    if (resolveCurrentUid() == null) {
+                        markFailed(liveItem, "RELAY_AUTH", "NO_SESSION", "Please sign in with Google again.")
+                        return
+                    }
+                    RelaySendResult.Unavailable(
+                        reason = "Missing Firebase ID token for relay.",
+                        code = "token_unavailable",
+                    )
                 }
             } else {
                 null
@@ -370,98 +420,136 @@ class OfflineSyncEngine(
             when (relayOutcome) {
                 is RelaySendResult.Accepted -> {
                     _relayState.value = RelayConnectionState.CONNECTED
-                    markSyncedAndRemove(item.messageId, relayOutcome.serverStatus, item.retryCount)
+                    logStage(liveItem, "RELAY_SEND", "OK:${relayOutcome.serverStatus}", "dup=${relayOutcome.duplicateIgnored}")
+                    markSyncedAndRemove(liveItem.messageId, relayOutcome.serverStatus, liveItem.retryCount)
+                    return
+                }
+
+                is RelaySendResult.Unauthorized -> {
+                    // Token still rejected after forced refresh — report honestly without masking as SENT
+                    val code = "HTTP_${relayOutcome.httpCode}:${relayOutcome.code}"
+                    markFailed(liveItem, "RELAY_AUTH", code, relayOutcome.message)
                     return
                 }
 
                 is RelaySendResult.Rejected -> {
-                    // Server explicitly denied (auth/membership/validation) — do NOT bypass via direct write
-                    val msg = "${relayOutcome.code}: ${relayOutcome.message}"
-                    dao.updateOutboxStatus(item.messageId, "FAILED", item.retryCount + 1, msg)
-                    dao.updateMessageSyncState(
-                        messageId = item.messageId,
-                        syncState = "FAILED",
-                        serverStatus = MessageStatus.FAILED.name,
-                        lastError = msg,
-                        retryCount = item.retryCount + 1,
-                    )
-                    Log.w("OfflineSync", "Relay rejected ${item.messageId}: $msg")
+                    // Server explicitly denied (authz/membership/validation) — do NOT bypass server rules
+                    val code = "HTTP_${relayOutcome.httpCode}:${relayOutcome.code}"
+                    markFailed(liveItem, "RELAY_SEND", code, relayOutcome.message)
                     return
                 }
 
                 is RelaySendResult.Unavailable -> {
+                    usedRelayFallback = true
                     _relayState.value = RelayConnectionState.FALLBACK_FIRESTORE
-                    Log.w("OfflineSync", "Relay unavailable (${relayOutcome.reason}); falling back to Firestore.")
+                    val code = relayOutcome.httpCode?.let { "HTTP_${it}:${relayOutcome.code}" } ?: relayOutcome.code
+                    logStage(liveItem, "FIRESTORE_FALLBACK", code, relayOutcome.reason)
                 }
 
                 null -> Unit // Relay disabled; use direct Firestore normally
             }
 
             // 2. Direct Firestore path (default when relay disabled, or safe fallback when relay is down)
-            val attachment = if (item.attachmentName.isNotBlank() || item.attachmentThumbBase64.isNotBlank()) {
+            stage = if (usedRelayFallback) "FIRESTORE_FALLBACK" else "FIRESTORE_DIRECT"
+            val attachment = if (liveItem.attachmentName.isNotBlank() || liveItem.attachmentThumbBase64.isNotBlank()) {
                 PreparedAttachment(
-                    name = item.attachmentName,
-                    mimeType = item.attachmentMimeType,
-                    sizeBytes = item.attachmentSizeBytes,
-                    thumbnailBase64 = item.attachmentThumbBase64,
-                    isImage = item.messageType == "IMAGE",
+                    name = liveItem.attachmentName,
+                    mimeType = liveItem.attachmentMimeType,
+                    sizeBytes = liveItem.attachmentSizeBytes,
+                    thumbnailBase64 = liveItem.attachmentThumbBase64,
+                    isImage = liveItem.messageType == "IMAGE",
                 )
             } else {
                 null
             }
 
-            val result = if (item.chatType == ChatType.GROUP.name) {
+            val result = if (liveItem.chatType == ChatType.GROUP.name) {
                 if (groupFallbackSender != null) {
-                    groupFallbackSender.invoke(item, attachment)
+                    groupFallbackSender.invoke(liveItem, attachment)
                 } else {
                     groupRepository.sendGroupMessageRemote(
-                        groupId = item.chatId,
-                        messageId = item.messageId,
-                        senderName = item.senderName,
-                        senderPhotoUrl = item.senderPhotoUrl,
-                        text = item.text,
+                        groupId = liveItem.chatId,
+                        messageId = liveItem.messageId,
+                        senderName = liveItem.senderName,
+                        senderPhotoUrl = liveItem.senderPhotoUrl,
+                        text = liveItem.text,
                         attachment = attachment,
                     )
                 }
             } else {
                 if (directFallbackSender != null) {
-                    directFallbackSender.invoke(item, attachment)
+                    directFallbackSender.invoke(liveItem, attachment)
                 } else {
                     chatRepository.sendDirectMessageRemote(
-                        peerId = item.peerId,
-                        peerDisplayName = item.peerDisplayName,
-                        peerUsername = item.peerUsername,
-                        peerPhotoUrl = item.peerPhotoUrl,
-                        senderName = item.senderName,
-                        senderPhotoUrl = item.senderPhotoUrl,
-                        text = item.text,
+                        peerId = liveItem.peerId,
+                        peerDisplayName = liveItem.peerDisplayName,
+                        peerUsername = liveItem.peerUsername,
+                        peerPhotoUrl = liveItem.peerPhotoUrl,
+                        senderName = liveItem.senderName,
+                        senderPhotoUrl = liveItem.senderPhotoUrl,
+                        text = liveItem.text,
                         attachment = attachment,
-                        explicitMessageId = item.messageId,
+                        explicitMessageId = liveItem.messageId,
                     )
                 }
             }
 
             result.onSuccess {
-                markSyncedAndRemove(item.messageId, MessageStatus.SENT.name, item.retryCount)
+                logStage(liveItem, stage, "OK:SENT", "synced")
+                markSyncedAndRemove(liveItem.messageId, MessageStatus.SENT.name, liveItem.retryCount)
             }.onFailure { error ->
-                val nextRetry = item.retryCount + 1
-                val msg = error.localizedMessage ?: "Failed to sync message"
-                val permanent = isPermanentError(msg) || nextRetry >= MAX_AUTO_RETRIES
-                val nextState = if (permanent) "FAILED" else "PENDING"
-                dao.updateOutboxStatus(item.messageId, nextState, nextRetry, msg)
-                dao.updateMessageSyncState(
-                    messageId = item.messageId,
-                    syncState = nextState,
-                    serverStatus = if (permanent) MessageStatus.FAILED.name else MessageStatus.PENDING.name,
-                    lastError = msg,
-                    retryCount = nextRetry,
-                )
-                Log.w("OfflineSync", "Message ${item.messageId} sync failed ($nextState): $msg")
+                handleFirestoreFailure(liveItem, stage, error)
             }
         } catch (e: CancellationException) {
+            // Reset BOTH outbox and message entity back to PENDING so UI never gets stuck in SENDING
             dao.updateOutboxStatus(item.messageId, "PENDING", item.retryCount, null)
+            dao.updateMessageSyncState(item.messageId, "PENDING", MessageStatus.PENDING.name, null, item.retryCount)
             throw e
+        } catch (e: Exception) {
+            handleFirestoreFailure(item, stage, e)
         }
+    }
+
+    private suspend fun handleFirestoreFailure(item: OutboxMessageEntity, stage: String, error: Throwable) {
+        val nextRetry = item.retryCount + 1
+        val errorCode = classifyErrorCode(error)
+        val rawMsg = error.localizedMessage ?: error.javaClass.simpleName
+        val diagnostic = "[$stage/$errorCode] $rawMsg"
+        val permanent = isPermanentFirestoreError(error) || nextRetry >= MAX_AUTO_RETRIES
+        val nextState = if (permanent) "FAILED" else "PENDING"
+
+        dao.updateOutboxStatus(item.messageId, nextState, nextRetry, diagnostic)
+        dao.updateMessageSyncState(
+            messageId = item.messageId,
+            syncState = nextState,
+            serverStatus = if (permanent) MessageStatus.FAILED.name else MessageStatus.PENDING.name,
+            lastError = diagnostic,
+            retryCount = nextRetry,
+        )
+        logStage(item, stage, "$errorCode:$nextState", "attempt=$nextRetry detail=$rawMsg")
+
+        if (!permanent) {
+            // Schedule bounded backoff retry so transient glitches recover automatically
+            val delayMs = (2_000L * (1L shl (nextRetry - 1).coerceAtMost(3))).coerceAtMost(16_000L)
+            scope.launch {
+                delay(delayMs)
+                flushPendingQueue()
+            }
+        }
+    }
+
+    private suspend fun markFailed(item: OutboxMessageEntity, stage: String, code: String, message: String) {
+        val diagnostic = "[$stage/$code] $message"
+        val nextRetry = item.retryCount + 1
+        dao.updateOutboxStatus(item.messageId, "FAILED", nextRetry, diagnostic)
+        dao.updateMessageSyncState(
+            messageId = item.messageId,
+            syncState = "FAILED",
+            serverStatus = MessageStatus.FAILED.name,
+            lastError = diagnostic,
+            retryCount = nextRetry,
+        )
+        logStage(item, stage, "$code:FAILED", "attempt=$nextRetry detail=$message")
     }
 
     private suspend fun markSyncedAndRemove(messageId: String, serverStatus: String, retryCount: Int) {
@@ -475,15 +563,39 @@ class OfflineSyncEngine(
         )
     }
 
-    private fun isPermanentError(message: String): Boolean {
-        val lower = message.lowercase()
+    private fun classifyErrorCode(error: Throwable): String = when (error) {
+        is FirebaseFirestoreException -> error.code.name
+        else -> error.javaClass.simpleName
+    }
+
+    private fun isPermanentFirestoreError(error: Throwable): Boolean {
+        if (error is FirebaseFirestoreException) {
+            return when (error.code) {
+                FirebaseFirestoreException.Code.PERMISSION_DENIED,
+                FirebaseFirestoreException.Code.INVALID_ARGUMENT,
+                FirebaseFirestoreException.Code.NOT_FOUND,
+                FirebaseFirestoreException.Code.FAILED_PRECONDITION,
+                FirebaseFirestoreException.Code.UNAUTHENTICATED -> true
+                else -> false
+            }
+        }
+        val lower = (error.message ?: "").lowercase()
         return lower.contains("permission_denied") ||
             lower.contains("no longer a member") ||
             lower.contains("no longer exists") ||
-            lower.contains("invalid")
+            lower.contains("invalid recipient") ||
+            lower.contains("must be signed in")
+    }
+
+    private fun logStage(item: OutboxMessageEntity, stage: String, code: String, detail: String) {
+        Log.i(
+            TAG,
+            "stage=$stage chatType=${item.chatType} chatId=${item.chatId} msg=${item.messageId} code=$code detail=$detail"
+        )
     }
 
     companion object {
+        private const val TAG = "MakadonSync"
         private const val MAX_AUTO_RETRIES = 4
     }
 }

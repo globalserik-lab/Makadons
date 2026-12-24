@@ -406,7 +406,6 @@ class ChatRepository(
 
             val chatExists = existsBestEffort(chatRef)
             val senderInboxExists = existsBestEffort(senderInboxRef)
-            val peerInboxExists = existsBestEffort(peerInboxRef)
 
             val myUsername = "user_${senderUid.takeLast(4)}"
             val messagePayload = buildMap<String, Any> {
@@ -431,118 +430,134 @@ class ChatRepository(
                 put("updatedAt", FieldValue.serverTimestamp())
             }
 
-            val batch = db.batch()
+            // NOTE: Sender cannot read userChats/{peerId}/conversations/{chatId} due to owner-only
+            // privacy rules. When the chat already exists, assume peer inbox exists and use update()
+            // with ONLY the rule-allowed preview keys (never overwriting muted/pinned/display fields).
+            // If peer deleted their inbox entry (NOT_FOUND), retry atomically with set().
+            val peerInboxCreateDoc = buildMap<String, Any> {
+                put("userId", peerId)
+                put("chatType", ChatType.DIRECT.name)
+                put("peerId", senderUid)
+                put("peerDisplayName", senderName.ifBlank { "Makadon User" }.take(80))
+                put("peerUsername", myUsername.take(40))
+                if (senderPhotoUrl.isNotBlank()) put("peerPhotoUrl", senderPhotoUrl.take(1000))
+                put("lastMessageText", preview)
+                put("lastMessageSenderId", senderUid)
+                put("lastMessageType", messageType.name)
+                put("lastMessageStatus", MessageStatus.SENT.name)
+                put("lastMessageAt", FieldValue.serverTimestamp())
+                put("unreadCount", 1L)
+                put("muted", false)
+                put("pinned", false)
+                put("updatedAt", FieldValue.serverTimestamp())
+            }
+            val peerInboxUpdateDoc = mapOf(
+                "lastMessageText" to preview,
+                "lastMessageSenderId" to senderUid,
+                "lastMessageType" to messageType.name,
+                "lastMessageStatus" to MessageStatus.SENT.name,
+                "lastMessageAt" to FieldValue.serverTimestamp(),
+                "unreadCount" to FieldValue.increment(1L),
+                "updatedAt" to FieldValue.serverTimestamp(),
+            )
 
-            if (!chatExists) {
-                batch.set(
-                    chatRef,
-                    mapOf(
-                        "participantIds" to participants,
-                        "createdBy" to senderUid,
-                        "lastMessageId" to explicitMessageId,
-                        "lastMessageText" to preview,
-                        "lastMessageSenderId" to senderUid,
-                        "lastMessageType" to messageType.name,
-                        "lastMessageStatus" to MessageStatus.SENT.name,
-                        "lastMessageAt" to FieldValue.serverTimestamp(),
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp(),
-                    ),
-                )
-            } else {
-                batch.update(
-                    chatRef,
-                    mapOf(
-                        "lastMessageId" to explicitMessageId,
-                        "lastMessageText" to preview,
-                        "lastMessageSenderId" to senderUid,
-                        "lastMessageType" to messageType.name,
-                        "lastMessageStatus" to MessageStatus.SENT.name,
-                        "lastMessageAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp(),
-                    ),
-                )
+            suspend fun commitDirectBatch(createPeerInbox: Boolean) {
+                val batch = db.batch()
+                if (!chatExists) {
+                    batch.set(
+                        chatRef,
+                        mapOf(
+                            "participantIds" to participants,
+                            "createdBy" to senderUid,
+                            "lastMessageId" to explicitMessageId,
+                            "lastMessageText" to preview,
+                            "lastMessageSenderId" to senderUid,
+                            "lastMessageType" to messageType.name,
+                            "lastMessageStatus" to MessageStatus.SENT.name,
+                            "lastMessageAt" to FieldValue.serverTimestamp(),
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp(),
+                        ),
+                    )
+                } else {
+                    batch.update(
+                        chatRef,
+                        mapOf(
+                            "lastMessageId" to explicitMessageId,
+                            "lastMessageText" to preview,
+                            "lastMessageSenderId" to senderUid,
+                            "lastMessageType" to messageType.name,
+                            "lastMessageStatus" to MessageStatus.SENT.name,
+                            "lastMessageAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp(),
+                        ),
+                    )
+                }
+
+                batch.set(messageRef, messagePayload)
+
+                if (!senderInboxExists) {
+                    batch.set(
+                        senderInboxRef,
+                        buildMap<String, Any> {
+                            put("userId", senderUid)
+                            put("chatType", ChatType.DIRECT.name)
+                            put("peerId", peerId)
+                            put("peerDisplayName", peerDisplayName.ifBlank { peerUsername }.take(80))
+                            put("peerUsername", peerUsername.ifBlank { "user" }.take(40))
+                            if (peerPhotoUrl.isNotBlank()) put("peerPhotoUrl", peerPhotoUrl.take(1000))
+                            put("lastMessageText", preview)
+                            put("lastMessageSenderId", senderUid)
+                            put("lastMessageType", messageType.name)
+                            put("lastMessageStatus", MessageStatus.SENT.name)
+                            put("lastMessageAt", FieldValue.serverTimestamp())
+                            put("unreadCount", 0L)
+                            put("muted", false)
+                            put("pinned", false)
+                            put("updatedAt", FieldValue.serverTimestamp())
+                        },
+                    )
+                } else {
+                    batch.update(
+                        senderInboxRef,
+                        buildMap<String, Any> {
+                            put("chatType", ChatType.DIRECT.name)
+                            put("peerDisplayName", peerDisplayName.ifBlank { peerUsername }.take(80))
+                            put("peerUsername", peerUsername.ifBlank { "user" }.take(40))
+                            if (peerPhotoUrl.isNotBlank()) put("peerPhotoUrl", peerPhotoUrl.take(1000))
+                            put("lastMessageText", preview)
+                            put("lastMessageSenderId", senderUid)
+                            put("lastMessageType", messageType.name)
+                            put("lastMessageStatus", MessageStatus.SENT.name)
+                            put("lastMessageAt", FieldValue.serverTimestamp())
+                            put("unreadCount", 0L)
+                            put("updatedAt", FieldValue.serverTimestamp(),)
+                        },
+                    )
+                }
+
+                if (createPeerInbox) {
+                    batch.set(peerInboxRef, peerInboxCreateDoc)
+                } else {
+                    batch.update(peerInboxRef, peerInboxUpdateDoc)
+                }
+
+                batch.commit().await()
             }
 
-            batch.set(messageRef, messagePayload)
-
-            if (!senderInboxExists) {
-                batch.set(
-                    senderInboxRef,
-                    buildMap<String, Any> {
-                        put("userId", senderUid)
-                        put("chatType", ChatType.DIRECT.name)
-                        put("peerId", peerId)
-                        put("peerDisplayName", peerDisplayName.ifBlank { peerUsername }.take(80))
-                        put("peerUsername", peerUsername.ifBlank { "user" }.take(40))
-                        if (peerPhotoUrl.isNotBlank()) put("peerPhotoUrl", peerPhotoUrl.take(1000))
-                        put("lastMessageText", preview)
-                        put("lastMessageSenderId", senderUid)
-                        put("lastMessageType", messageType.name)
-                        put("lastMessageStatus", MessageStatus.SENT.name)
-                        put("lastMessageAt", FieldValue.serverTimestamp())
-                        put("unreadCount", 0L)
-                        put("muted", false)
-                        put("pinned", false)
-                        put("updatedAt", FieldValue.serverTimestamp())
-                    },
-                )
-            } else {
-                batch.update(
-                    senderInboxRef,
-                    buildMap<String, Any> {
-                        put("chatType", ChatType.DIRECT.name)
-                        put("peerDisplayName", peerDisplayName.ifBlank { peerUsername }.take(80))
-                        put("peerUsername", peerUsername.ifBlank { "user" }.take(40))
-                        if (peerPhotoUrl.isNotBlank()) put("peerPhotoUrl", peerPhotoUrl.take(1000))
-                        put("lastMessageText", preview)
-                        put("lastMessageSenderId", senderUid)
-                        put("lastMessageType", messageType.name)
-                        put("lastMessageStatus", MessageStatus.SENT.name)
-                        put("lastMessageAt", FieldValue.serverTimestamp())
-                        put("unreadCount", 0L)
-                        put("updatedAt", FieldValue.serverTimestamp())
-                    },
-                )
+            try {
+                commitDirectBatch(createPeerInbox = !chatExists)
+            } catch (e: com.google.firebase.firestore.FirebaseFirestoreException) {
+                if (chatExists &&
+                    e.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.NOT_FOUND &&
+                    (e.message?.contains(peerId) == true || e.message?.contains("userChats") == true)
+                ) {
+                    // Peer previously removed their conversation inbox row; re-create atomically
+                    commitDirectBatch(createPeerInbox = true)
+                } else {
+                    throw e
+                }
             }
-
-            if (!peerInboxExists) {
-                batch.set(
-                    peerInboxRef,
-                    buildMap<String, Any> {
-                        put("userId", peerId)
-                        put("chatType", ChatType.DIRECT.name)
-                        put("peerId", senderUid)
-                        put("peerDisplayName", senderName.ifBlank { "Makadon User" }.take(80))
-                        put("peerUsername", myUsername.take(40))
-                        if (senderPhotoUrl.isNotBlank()) put("peerPhotoUrl", senderPhotoUrl.take(1000))
-                        put("lastMessageText", preview)
-                        put("lastMessageSenderId", senderUid)
-                        put("lastMessageType", messageType.name)
-                        put("lastMessageStatus", MessageStatus.SENT.name)
-                        put("lastMessageAt", FieldValue.serverTimestamp())
-                        put("unreadCount", 1L)
-                        put("muted", false)
-                        put("pinned", false)
-                        put("updatedAt", FieldValue.serverTimestamp())
-                    },
-                )
-            } else {
-                batch.update(
-                    peerInboxRef,
-                    mapOf(
-                        "lastMessageText" to preview,
-                        "lastMessageSenderId" to senderUid,
-                        "lastMessageType" to messageType.name,
-                        "lastMessageStatus" to MessageStatus.SENT.name,
-                        "lastMessageAt" to FieldValue.serverTimestamp(),
-                        "unreadCount" to FieldValue.increment(1L),
-                        "updatedAt" to FieldValue.serverTimestamp(),
-                    ),
-                )
-            }
-
-            batch.commit().await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
