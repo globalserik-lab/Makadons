@@ -12,18 +12,16 @@ import com.example.data.repository.ChatRepository
 import com.example.data.repository.UserRepository
 import com.example.domain.model.ChatFilter
 import com.example.domain.model.ChatType
-import com.example.domain.model.PublicProfile
 import com.example.domain.model.UiState
 import com.example.domain.model.UserConversation
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -33,7 +31,6 @@ data class ConversationRowUi(
     val peerOnline: Boolean = false,
 )
 
-@OptIn(ExperimentalCoroutinesApi::class)
 class ChatsViewModel(
     private val chatRepository: ChatRepository,
     private val userRepository: UserRepository,
@@ -67,18 +64,20 @@ class ChatsViewModel(
     private val _syncError = MutableStateFlow<String?>(null)
     val syncError: StateFlow<String?> = _syncError.asStateFlow()
 
-    private val discoverableProfiles: StateFlow<Map<String, PublicProfile>> =
+    // Track only online booleans by userId so unrelated profile edits don't recompute chat lists.
+    private val onlineUserIds: StateFlow<Set<String>> =
         userRepository.observeDiscoverableProfiles(excludeUserId = currentUserId)
-            .map { list -> list.associateBy { it.userId } }
+            .map { list -> list.asSequence().filter { it.online }.map { it.userId }.toSet() }
+            .distinctUntilChanged()
             .catch { error ->
                 val root = extractFirestoreRootError(error)
                 if (root == null && error is CancellationException) throw error
                 Log.w("ChatsVM", "Presence lookup skipped", root ?: error)
-                emit(emptyMap())
+                emit(emptySet())
             }
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyMap())
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptySet())
 
-    // All local conversations from Room for unread count badges & notification diffing
+    // Single Room query powering unread badges, filters, and list rendering.
     private val allLocalConversations: StateFlow<List<UserConversation>> =
         chatRepository.observeConversationsLocal(currentUserId, ChatFilter.ALL)
             .catch { error ->
@@ -87,25 +86,20 @@ class ChatsViewModel(
             }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
 
-    // Filtered conversations directly from Room (Local-First)
-    private val filteredLocalConversations: StateFlow<List<UserConversation>> =
-        _chatFilter.flatMapLatest { filter ->
-            chatRepository.observeConversationsLocal(currentUserId, filter)
-        }
-            .catch { error ->
-                Log.w("ChatsVM", "Filtered Room read failed", error)
-                emit(emptyList())
-            }
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
-
     val conversationsState: StateFlow<UiState<List<ConversationRowUi>>> = combine(
-        filteredLocalConversations,
-        discoverableProfiles,
+        allLocalConversations,
+        _chatFilter,
+        onlineUserIds,
         _filterQuery,
         _syncError,
-    ) { localList, profiles, query, syncErr ->
+    ) { localList, filter, onlineIds, query, syncErr ->
+        val byType = when (filter) {
+            ChatFilter.ALL -> localList
+            ChatFilter.DIRECT -> localList.filter { it.resolvedChatType() == ChatType.DIRECT }
+            ChatFilter.GROUPS -> localList.filter { it.resolvedChatType() == ChatType.GROUP }
+        }
         val trimmed = query.trim().lowercase()
-        val mapped = localList
+        val mapped = byType
             .filter { conv ->
                 trimmed.isEmpty() ||
                     conv.peerDisplayName.lowercase().contains(trimmed) ||
@@ -116,8 +110,7 @@ class ChatsViewModel(
             .map { conv ->
                 ConversationRowUi(
                     conversation = conv,
-                    peerOnline = conv.resolvedChatType() == ChatType.DIRECT &&
-                        profiles[conv.peerId]?.online == true,
+                    peerOnline = conv.resolvedChatType() == ChatType.DIRECT && conv.peerId in onlineIds,
                 )
             }
         if (mapped.isEmpty() && syncErr != null && localList.isEmpty()) {
@@ -129,9 +122,15 @@ class ChatsViewModel(
 
     val totalUnread: StateFlow<Long> = allLocalConversations
         .map { list -> list.sumOf { if (it.muted) 0L else it.unreadCount } }
+        .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), 0L)
 
     init {
+        // Restore archived conversation summaries from Android/media/ so old chats appear immediately offline
+        viewModelScope.launch {
+            chatRepository.restoreArchivedConversations(currentUserId)
+        }
+
         // Cloud -> Room incremental sync listener (keeps Room up to date while online)
         viewModelScope.launch {
             chatRepository.syncConversationsFromCloud(currentUserId) { remoteList ->

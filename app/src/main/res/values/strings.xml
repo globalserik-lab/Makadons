@@ -30,6 +30,13 @@
     <string name="cd_send_message">Send message</string>
     <string name="cd_attach">Attach image or file</string>
     <string name="cd_cancel_edit">Cancel editing</string>
+    <string name="cd_cancel_reply">Cancel reply</string>
+    <string name="action_reply">Reply</string>
+    <string name="action_download">Save to Downloads</string>
+    <string name="cd_download_file">Download file to Downloads</string>
+    <string name="cd_download_image">Save photo to Downloads</string>
+    <string name="label_replying_to">Replying to %1$s</string>
+    <string name="label_reply_you">You</string>
     <string name="cd_more_options">More options</string>
     <string name="cd_avatar">Profile avatar</string>
     <string name="cd_group_info">Group details and members</string>

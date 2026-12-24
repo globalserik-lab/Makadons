@@ -2,6 +2,7 @@ package com.example.data.repository
 
 import com.example.core.common.OperationType
 import com.example.core.common.handleFirestoreError
+import com.example.core.storage.ChatMediaArchive
 import com.example.data.attachment.PreparedAttachment
 import com.example.data.local.ConversationEntity
 import com.example.data.local.GroupEntity
@@ -14,6 +15,7 @@ import com.example.domain.model.GroupMessageDoc
 import com.example.domain.model.MessageStatus
 import com.example.domain.model.MessageType
 import com.example.domain.model.PublicProfile
+import com.example.domain.model.ReplyTarget
 import com.google.firebase.Firebase
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
@@ -25,8 +27,10 @@ import com.google.firebase.firestore.MetadataChanges
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 import java.util.UUID
@@ -35,6 +39,7 @@ class GroupRepository(
     private val db: FirebaseFirestore,
     private val dao: MakadonDao,
     private val auth: FirebaseAuth = Firebase.auth,
+    private val archive: ChatMediaArchive? = null,
 ) {
     private fun requireUserId(): String =
         auth.currentUser?.uid
@@ -85,17 +90,18 @@ class GroupRepository(
             .limit(pageSize)
             .snapshots(MetadataChanges.INCLUDE)
             .map { querySnapshot ->
-                val toUpsert = mutableListOf<MessageEntity>()
+                val pendingIds = dao.getOutboxMessageIdsForChat(groupId).toSet()
+                val toUpsert = ArrayList<MessageEntity>(querySnapshot.documents.size)
+                val syncedOutboxIds = mutableListOf<String>()
+
                 querySnapshot.documents.forEach { doc ->
                     val msg = doc.toObject(GroupMessageDoc::class.java, ServerTimestampBehavior.ESTIMATE)
                         ?: return@forEach
                     val msgId = doc.id
-                    val pendingLocal = dao.getOutboxMessage(msgId)
+                    val isInOutbox = msgId in pendingIds
                     val isPendingWrite = doc.metadata.hasPendingWrites()
-                    val localState = when {
-                        pendingLocal != null && isPendingWrite -> "SENDING"
-                        else -> "SYNCED"
-                    }
+                    val localState = if (isInOutbox && isPendingWrite) "SENDING" else "SYNCED"
+
                     toUpsert.add(
                         MessageEntity(
                             messageId = msgId,
@@ -116,19 +122,27 @@ class GroupRepository(
                             attachmentSizeBytes = msg.attachmentSizeBytes,
                             attachmentUrl = msg.attachmentUrl,
                             attachmentThumbBase64 = msg.attachmentThumbBase64,
+                            replyToMessageId = msg.replyToMessageId,
+                            replyToSenderId = msg.replyToSenderId,
+                            replyToSenderName = msg.replyToSenderName,
+                            replyToText = msg.replyToText,
+                            replyToType = msg.replyToType,
                             createdAtMillis = msg.createdAt?.toDate()?.time ?: System.currentTimeMillis(),
                             editedAtMillis = msg.editedAt?.toDate()?.time ?: 0L,
                             updatedAtMillis = msg.updatedAt?.toDate()?.time ?: System.currentTimeMillis(),
                         )
                     )
-                    if (!isPendingWrite && pendingLocal != null) {
-                        dao.removeOutboxMessage(msgId)
+                    if (!isPendingWrite && isInOutbox) {
+                        syncedOutboxIds.add(msgId)
                     }
                 }
                 if (toUpsert.isNotEmpty()) {
                     dao.upsertMessages(toUpsert)
+                    syncedOutboxIds.forEach { dao.removeOutboxMessage(it) }
+                    archive?.scheduleSaveChat(currentUserId, groupId) { dao.getAllMessagesForChat(groupId) }
                 }
             }
+            .flowOn(Dispatchers.IO)
             .catch { error ->
                 if (auth.currentUser?.uid == currentUserId) {
                     handleFirestoreError(error, OperationType.LIST, "groups/$groupId/messages")
@@ -174,6 +188,11 @@ class GroupRepository(
                     attachmentSizeBytes = msg.attachmentSizeBytes,
                     attachmentUrl = msg.attachmentUrl,
                     attachmentThumbBase64 = msg.attachmentThumbBase64,
+                    replyToMessageId = msg.replyToMessageId,
+                    replyToSenderId = msg.replyToSenderId,
+                    replyToSenderName = msg.replyToSenderName,
+                    replyToText = msg.replyToText,
+                    replyToType = msg.replyToType,
                     createdAtMillis = msg.createdAt?.toDate()?.time ?: 0L,
                     editedAtMillis = msg.editedAt?.toDate()?.time ?: 0L,
                     updatedAtMillis = msg.updatedAt?.toDate()?.time ?: 0L,
@@ -320,15 +339,33 @@ class GroupRepository(
         senderPhotoUrl: String,
         text: String,
         attachment: PreparedAttachment?,
+        replyTo: ReplyTarget? = null,
+        isRetry: Boolean = false,
     ): Result<Unit> {
         val path = "groups/$groupId/messages/$messageId"
         return try {
             val senderUid = requireUserId()
             val groupRef = db.collection("groups").document(groupId)
-            val groupSnap = groupRef.get().await()
-            val groupDoc = groupSnap.toObject(GroupDoc::class.java, ServerTimestampBehavior.ESTIMATE)
-                ?: error("Group no longer exists.")
-            val memberIds = groupDoc.memberIds.distinct()
+
+            // Fast-path: reuse cached group metadata from Room to eliminate 2-3 sequential RTTs.
+            val localGroup = dao.getGroup(groupId)
+            val cachedMemberIds = localGroup?.memberIds().orEmpty()
+            var groupTitle = localGroup?.title.orEmpty()
+            var groupAvatarThumb = localGroup?.avatarThumbBase64.orEmpty()
+            var memberIds = if (senderUid in cachedMemberIds && !isRetry) {
+                cachedMemberIds.distinct()
+            } else {
+                emptyList()
+            }
+
+            if (memberIds.isEmpty()) {
+                val groupSnap = groupRef.get().await()
+                val groupDoc = groupSnap.toObject(GroupDoc::class.java, ServerTimestampBehavior.ESTIMATE)
+                    ?: error("Group no longer exists.")
+                memberIds = groupDoc.memberIds.distinct()
+                groupTitle = groupDoc.title
+                groupAvatarThumb = groupDoc.avatarThumbBase64
+            }
             require(senderUid in memberIds) { "You are no longer a member of this group." }
 
             val trimmedText = text.trim()
@@ -344,19 +381,23 @@ class GroupRepository(
             }
 
             val msgRef = groupRef.collection("messages").document(messageId)
-            // Idempotency guard: skip duplicate batch if relay already wrote this messageId
-            val alreadyExists = runCatching { msgRef.get().await().exists() }.getOrDefault(false)
-            if (alreadyExists) {
-                return Result.success(Unit)
-            }
-
             val senderInboxRef = db.collection("userChats").document(senderUid)
                 .collection("conversations").document(groupId)
-            val senderInboxExists = runCatching { senderInboxRef.get().await().exists() }.getOrDefault(false)
 
-            val messagePayload = buildMap<String, Any> {
+            if (isRetry) {
+                val alreadyExists = runCatching { msgRef.get().await().exists() }.getOrDefault(false)
+                if (alreadyExists) {
+                    return Result.success(Unit)
+                }
+            }
+
+            var usedCachedGroup = memberIds.isNotEmpty()
+            val senderInboxExists = dao.getConversation(groupId) != null ||
+                runCatching { senderInboxRef.get().await().exists() }.getOrDefault(false)
+
+            fun buildGroupMessagePayload(activeMembers: List<String>) = buildMap<String, Any> {
                 put("groupId", groupId)
-                put("memberIds", memberIds)
+                put("memberIds", activeMembers)
                 put("senderId", senderUid)
                 put("senderName", senderName.ifBlank { "Member" }.take(80))
                 if (senderPhotoUrl.isNotBlank()) put("senderPhotoUrl", senderPhotoUrl.take(1000))
@@ -373,9 +414,18 @@ class GroupRepository(
                         put("attachmentThumbBase64", attachment.thumbnailBase64)
                     }
                 }
+                if (replyTo != null && replyTo.messageId.isNotBlank()) {
+                    put("replyToMessageId", replyTo.messageId.take(128))
+                    put("replyToSenderId", replyTo.senderId.take(128))
+                    put("replyToSenderName", replyTo.senderName.take(80))
+                    put("replyToText", replyTo.previewText.take(500))
+                    put("replyToType", MessageType.fromRaw(replyTo.messageType).name)
+                }
                 put("createdAt", FieldValue.serverTimestamp())
                 put("updatedAt", FieldValue.serverTimestamp())
             }
+
+            var messagePayload = buildGroupMessagePayload(memberIds)
 
             // NOTE: Sender cannot read other members' userChats/{memberId}/conversations/{groupId}
             // due to owner-only privacy rules. Always update() other members' inbox rows using only
@@ -415,10 +465,10 @@ class GroupRepository(
                                 put("userId", memberId)
                                 put("chatType", ChatType.GROUP.name)
                                 put("peerId", groupId)
-                                put("peerDisplayName", groupDoc.title.take(80))
+                                put("peerDisplayName", groupTitle.take(80))
                                 put("peerUsername", "group")
-                                if (groupDoc.avatarThumbBase64.isNotBlank()) {
-                                    put("avatarThumbBase64", groupDoc.avatarThumbBase64.take(120_000))
+                                if (groupAvatarThumb.isNotBlank()) {
+                                    put("avatarThumbBase64", groupAvatarThumb.take(120_000))
                                 }
                                 put("memberCount", memberIds.size.toLong())
                                 put("lastMessageText", preview)
@@ -437,7 +487,7 @@ class GroupRepository(
                         batch.update(
                             inboxRef,
                             buildMap<String, Any> {
-                                put("peerDisplayName", groupDoc.title.take(80))
+                                put("peerDisplayName", groupTitle.take(80))
                                 put("memberCount", memberIds.size.toLong())
                                 put("lastMessageText", preview)
                                 put("lastMessageSenderId", senderUid)
@@ -461,6 +511,22 @@ class GroupRepository(
                     return Result.success(Unit)
                 } catch (e: com.google.firebase.firestore.FirebaseFirestoreException) {
                     lastError = e
+                    if (usedCachedGroup &&
+                        (e.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED ||
+                            e.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.FAILED_PRECONDITION)
+                    ) {
+                        usedCachedGroup = false
+                        val freshDoc = runCatching {
+                            groupRef.get().await().toObject(GroupDoc::class.java, ServerTimestampBehavior.ESTIMATE)
+                        }.getOrNull()
+                        if (freshDoc != null && senderUid in freshDoc.memberIds) {
+                            memberIds = freshDoc.memberIds.distinct()
+                            groupTitle = freshDoc.title
+                            groupAvatarThumb = freshDoc.avatarThumbBase64
+                            messagePayload = buildGroupMessagePayload(memberIds)
+                            continue
+                        }
+                    }
                     if (e.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.NOT_FOUND) {
                         val missingMember = memberIds.firstOrNull { uid ->
                             uid !in membersToCreate && e.message?.contains("userChats/$uid/conversations/$groupId") == true

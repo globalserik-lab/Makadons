@@ -154,7 +154,7 @@ fun AuthScreen(
                             color = Color.White,
                         )
                         Text(
-                            text = "Version 0.2.2 • Local-First + Relay",
+                            text = "Version 0.2.2 • Local-First",
                             style = MaterialTheme.typography.labelSmall,
                             color = Color.White.copy(alpha = 0.88f),
                         )

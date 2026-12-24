@@ -573,3 +573,129 @@ test("Contacts subcollection is strictly owner-only", async () => {
     bobDb.collection("users").doc(ALICE_UID).collection("contacts").get()
   );
 });
+
+test("Optional reply metadata is allowed on create and immutable on update for DIRECT and GROUP chats", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const ts = pastTs(3000);
+
+  // Direct chat setup + reply message
+  const directBatch = aliceDb.batch();
+  const chatRef = aliceDb.collection("chats").doc(CHAT_ID);
+  directBatch.set(chatRef, {
+    participantIds: PARTICIPANTS,
+    createdBy: ALICE_UID,
+    createdAt: ts,
+    updatedAt: ts,
+  });
+  directBatch.set(chatRef.collection("messages").doc("reply_d1"), {
+    chatId: CHAT_ID,
+    participantIds: PARTICIPANTS,
+    senderId: ALICE_UID,
+    receiverId: BOB_UID,
+    text: "Agreed, see you at 5!",
+    messageType: "TEXT",
+    status: "SENT",
+    edited: false,
+    deleted: false,
+    replyToMessageId: "orig_d1",
+    replyToSenderId: BOB_UID,
+    replyToSenderName: "Bob",
+    replyToText: "Can we meet at 5?",
+    replyToType: "TEXT",
+    createdAt: ts,
+    updatedAt: ts,
+  });
+  await assertSucceeds(directBatch.commit());
+
+  // Invalid replyToType rejected in DIRECT chat
+  await assertFails(
+    chatRef.collection("messages").doc("reply_d_bad").set({
+      chatId: CHAT_ID,
+      participantIds: PARTICIPANTS,
+      senderId: ALICE_UID,
+      receiverId: BOB_UID,
+      text: "Bad type",
+      messageType: "TEXT",
+      status: "SENT",
+      edited: false,
+      deleted: false,
+      replyToMessageId: "orig_d1",
+      replyToType: "VOICE_INVALID",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Mutating replyToText on edit is denied
+  await assertFails(
+    chatRef.collection("messages").doc("reply_d1").update({
+      text: "Edited text",
+      replyToText: "Spoofed quote",
+      edited: true,
+      editedAt: pastTs(500),
+      updatedAt: pastTs(500),
+    })
+  );
+
+  // Group setup + reply message
+  const groupBatch = aliceDb.batch();
+  const groupRef = aliceDb.collection("groups").doc(GROUP_ID);
+  groupBatch.set(groupRef, {
+    title: "Reply Squad",
+    createdBy: ALICE_UID,
+    adminIds: [ALICE_UID],
+    memberIds: [ALICE_UID, BOB_UID],
+    createdAt: ts,
+    updatedAt: ts,
+  });
+  groupBatch.set(groupRef.collection("messages").doc("reply_g1"), {
+    groupId: GROUP_ID,
+    memberIds: [ALICE_UID, BOB_UID],
+    senderId: ALICE_UID,
+    senderName: "Alice",
+    text: "Nice shot!",
+    messageType: "TEXT",
+    status: "SENT",
+    edited: false,
+    deleted: false,
+    replyToMessageId: "orig_g1",
+    replyToSenderId: BOB_UID,
+    replyToSenderName: "Bob",
+    replyToText: "Photo",
+    replyToType: "IMAGE",
+    createdAt: ts,
+    updatedAt: ts,
+  });
+  await assertSucceeds(groupBatch.commit());
+
+  // Invalid replyToType rejected in GROUP chat
+  await assertFails(
+    bobDb.collection("groups").doc(GROUP_ID).collection("messages").doc("reply_g_bad").set({
+      groupId: GROUP_ID,
+      memberIds: [ALICE_UID, BOB_UID],
+      senderId: BOB_UID,
+      senderName: "Bob",
+      text: "Bad type",
+      messageType: "TEXT",
+      status: "SENT",
+      edited: false,
+      deleted: false,
+      replyToMessageId: "orig_g1",
+      replyToType: "STICKER",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Mutating reply metadata on group edit is denied
+  await assertFails(
+    aliceDb.collection("groups").doc(GROUP_ID).collection("messages").doc("reply_g1").update({
+      text: "Edited group reply",
+      replyToSenderName: "Spoofed",
+      edited: true,
+      editedAt: pastTs(500),
+      updatedAt: pastTs(500),
+    })
+  );
+});

@@ -131,12 +131,18 @@ data class ChatMessage(
     val attachmentSizeBytes: Long = 0L,
     val attachmentUrl: String = "",
     val attachmentThumbBase64: String = "",
+    val replyToMessageId: String = "",
+    val replyToSenderId: String = "",
+    val replyToSenderName: String = "",
+    val replyToText: String = "",
+    val replyToType: String = "",
     @ServerTimestamp val createdAt: Timestamp? = null,
     val deliveredAt: Timestamp? = null,
     val readAt: Timestamp? = null,
     val editedAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null,
 ) {
+    fun hasReply(): Boolean = replyToMessageId.isNotBlank()
     fun resolvedType(): MessageType = MessageType.fromRaw(messageType)
     fun resolvedStatus(
         localSyncState: String = "SYNCED",
@@ -191,9 +197,22 @@ data class GroupMessageDoc(
     val attachmentSizeBytes: Long = 0L,
     val attachmentUrl: String = "",
     val attachmentThumbBase64: String = "",
+    val replyToMessageId: String = "",
+    val replyToSenderId: String = "",
+    val replyToSenderName: String = "",
+    val replyToText: String = "",
+    val replyToType: String = "",
     @ServerTimestamp val createdAt: Timestamp? = null,
     val editedAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null,
+)
+
+data class ReplyTarget(
+    val messageId: String,
+    val senderId: String,
+    val senderName: String,
+    val previewText: String,
+    val messageType: String = MessageType.TEXT.name,
 )
 
 data class MessageUiModel(

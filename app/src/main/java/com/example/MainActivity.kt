@@ -58,12 +58,12 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.core.common.NetworkMonitor
 import com.example.core.common.NotificationHelper
-import com.example.core.datastore.RelayPreferences
 import com.example.core.datastore.ThemePreferences
+import com.example.core.storage.ChatMediaArchive
+import com.example.core.storage.FileDownloader
 import com.example.data.attachment.AttachmentProcessor
 import com.example.data.local.MakadonDatabase
 import com.example.data.local.OfflineSyncEngine
-import com.example.data.relay.RelayClient
 import com.example.data.repository.AuthRepository
 import com.example.data.repository.ChatRepository
 import com.example.data.repository.GroupRepository
@@ -117,21 +117,19 @@ class MainActivity : ComponentActivity() {
         val localDb = MakadonDatabase.getInstance(appContext)
         val dao = localDb.dao()
 
+        val chatMediaArchive = ChatMediaArchive(appContext)
+        val fileDownloader = FileDownloader(appContext)
         val authRepository = AuthRepository()
         val userRepository = UserRepository(firestore)
-        val chatRepository = ChatRepository(firestore, dao)
-        val groupRepository = GroupRepository(firestore, dao)
+        val chatRepository = ChatRepository(firestore, dao, archive = chatMediaArchive)
+        val groupRepository = GroupRepository(firestore, dao, archive = chatMediaArchive)
         val attachmentProcessor = AttachmentProcessor(appContext)
         val networkMonitor = NetworkMonitor(appContext)
-        val relayPreferences = RelayPreferences(appContext)
-        val relayClient = RelayClient()
         val offlineSyncEngine = OfflineSyncEngine(
             dao = dao,
             chatRepository = chatRepository,
             groupRepository = groupRepository,
             networkMonitor = networkMonitor,
-            relayClient = relayClient,
-            relayPreferences = relayPreferences,
         ).also { it.startAutoSync() }
         val themePreferences = ThemePreferences(appContext)
 
@@ -147,10 +145,10 @@ class MainActivity : ComponentActivity() {
                     groupRepository = groupRepository,
                     offlineSyncEngine = offlineSyncEngine,
                     attachmentProcessor = attachmentProcessor,
+                    chatMediaArchive = chatMediaArchive,
+                    fileDownloader = fileDownloader,
                     networkMonitor = networkMonitor,
                     themePreferences = themePreferences,
-                    relayPreferences = relayPreferences,
-                    relayClient = relayClient,
                     compactBubbles = compactBubbles,
                     pendingChatRoute = pendingChatRoute,
                     onConsumePendingChat = { pendingChatRoute = null },
@@ -201,10 +199,10 @@ private fun MakadonRootApp(
     groupRepository: GroupRepository,
     offlineSyncEngine: OfflineSyncEngine,
     attachmentProcessor: AttachmentProcessor,
+    chatMediaArchive: ChatMediaArchive,
+    fileDownloader: FileDownloader,
     networkMonitor: NetworkMonitor,
     themePreferences: ThemePreferences,
-    relayPreferences: RelayPreferences,
-    relayClient: RelayClient,
     compactBubbles: Boolean,
     pendingChatRoute: ChatRouteArgs?,
     onConsumePendingChat: () -> Unit,
@@ -229,10 +227,10 @@ private fun MakadonRootApp(
                 groupRepository = groupRepository,
                 offlineSyncEngine = offlineSyncEngine,
                 attachmentProcessor = attachmentProcessor,
+                chatMediaArchive = chatMediaArchive,
+                fileDownloader = fileDownloader,
                 networkMonitor = networkMonitor,
                 themePreferences = themePreferences,
-                relayPreferences = relayPreferences,
-                relayClient = relayClient,
                 compactBubbles = compactBubbles,
                 pendingChatRoute = pendingChatRoute,
                 onConsumePendingChat = onConsumePendingChat,
@@ -251,10 +249,10 @@ private fun AuthenticatedMessengerShell(
     groupRepository: GroupRepository,
     offlineSyncEngine: OfflineSyncEngine,
     attachmentProcessor: AttachmentProcessor,
+    chatMediaArchive: ChatMediaArchive,
+    fileDownloader: FileDownloader,
     networkMonitor: NetworkMonitor,
     themePreferences: ThemePreferences,
-    relayPreferences: RelayPreferences,
-    relayClient: RelayClient,
     compactBubbles: Boolean,
     pendingChatRoute: ChatRouteArgs?,
     onConsumePendingChat: () -> Unit,
@@ -356,11 +354,6 @@ private fun AuthenticatedMessengerShell(
                 SettingsViewModel(
                     userRepository = userRepository,
                     themePreferences = themePreferences,
-                    relayPreferences = relayPreferences,
-                    relayClient = relayClient,
-                    relayState = offlineSyncEngine.relayState,
-                    relayAutoStatus = offlineSyncEngine.relayStatusMessage,
-                    onVerifyRelay = { overrideUrl -> offlineSyncEngine.verifyAndActivateRelay(overrideUrl) },
                     currentUserId = currentUserId,
                 )
             }
@@ -422,6 +415,8 @@ private fun AuthenticatedMessengerShell(
                             userRepository = userRepository,
                             offlineSyncEngine = offlineSyncEngine,
                             attachmentProcessor = attachmentProcessor,
+                            chatMediaArchive = chatMediaArchive,
+                            fileDownloader = fileDownloader,
                             networkMonitor = networkMonitor,
                             currentUserId = currentUserId,
                             routeArgs = currentChat,

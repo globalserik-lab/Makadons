@@ -132,6 +132,11 @@ service cloud.firestore {
         (!('attachmentSizeBytes' in data) || (data.attachmentSizeBytes is int && data.attachmentSizeBytes >= 0 && data.attachmentSizeBytes <= 52428800)) &&
         isOptionalString(data, 'attachmentUrl', 1000) &&
         isOptionalString(data, 'attachmentThumbBase64', 120000) &&
+        isOptionalString(data, 'replyToMessageId', 128) &&
+        isOptionalString(data, 'replyToSenderId', 128) &&
+        isOptionalString(data, 'replyToSenderName', 80) &&
+        isOptionalString(data, 'replyToText', 500) &&
+        (!('replyToType' in data) || data.replyToType in ['', 'TEXT', 'IMAGE', 'FILE']) &&
         isValidTimestamp(data.createdAt) &&
         isOptionalTimestamp(data, 'deliveredAt') &&
         isOptionalTimestamp(data, 'readAt') &&
@@ -176,6 +181,11 @@ service cloud.firestore {
         (!('attachmentSizeBytes' in data) || (data.attachmentSizeBytes is int && data.attachmentSizeBytes >= 0 && data.attachmentSizeBytes <= 52428800)) &&
         isOptionalString(data, 'attachmentUrl', 1000) &&
         isOptionalString(data, 'attachmentThumbBase64', 120000) &&
+        isOptionalString(data, 'replyToMessageId', 128) &&
+        isOptionalString(data, 'replyToSenderId', 128) &&
+        isOptionalString(data, 'replyToSenderName', 80) &&
+        isOptionalString(data, 'replyToText', 500) &&
+        (!('replyToType' in data) || data.replyToType in ['', 'TEXT', 'IMAGE', 'FILE']) &&
         isValidTimestamp(data.createdAt) &&
         isOptionalTimestamp(data, 'editedAt') &&
         isValidTimestamp(data.updatedAt);
@@ -314,7 +324,7 @@ service cloud.firestore {
           incoming().edited == false &&
           incoming().deleted == false &&
           incoming().keys().hasAll(['chatId', 'participantIds', 'senderId', 'receiverId', 'text', 'messageType', 'status', 'edited', 'deleted', 'createdAt', 'updatedAt']) &&
-          incoming().keys().hasOnly(['chatId', 'participantIds', 'senderId', 'receiverId', 'text', 'messageType', 'status', 'edited', 'deleted', 'attachmentName', 'attachmentMimeType', 'attachmentSizeBytes', 'attachmentUrl', 'attachmentThumbBase64', 'createdAt', 'deliveredAt', 'readAt', 'editedAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['chatId', 'participantIds', 'senderId', 'receiverId', 'text', 'messageType', 'status', 'edited', 'deleted', 'attachmentName', 'attachmentMimeType', 'attachmentSizeBytes', 'attachmentUrl', 'attachmentThumbBase64', 'replyToMessageId', 'replyToSenderId', 'replyToSenderName', 'replyToText', 'replyToType', 'createdAt', 'deliveredAt', 'readAt', 'editedAt', 'updatedAt']) &&
           existsAfter(/databases/$(database)/documents/chats/$(chatId)) &&
           getAfter(/databases/$(database)/documents/chats/$(chatId)).data.participantIds == incoming().participantIds;
 
@@ -416,7 +426,7 @@ service cloud.firestore {
           incoming().edited == false &&
           incoming().deleted == false &&
           incoming().keys().hasAll(['groupId', 'memberIds', 'senderId', 'senderName', 'text', 'messageType', 'status', 'edited', 'deleted', 'createdAt', 'updatedAt']) &&
-          incoming().keys().hasOnly(['groupId', 'memberIds', 'senderId', 'senderName', 'senderPhotoUrl', 'text', 'messageType', 'status', 'edited', 'deleted', 'attachmentName', 'attachmentMimeType', 'attachmentSizeBytes', 'attachmentUrl', 'attachmentThumbBase64', 'createdAt', 'editedAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['groupId', 'memberIds', 'senderId', 'senderName', 'senderPhotoUrl', 'text', 'messageType', 'status', 'edited', 'deleted', 'attachmentName', 'attachmentMimeType', 'attachmentSizeBytes', 'attachmentUrl', 'attachmentThumbBase64', 'replyToMessageId', 'replyToSenderId', 'replyToSenderName', 'replyToText', 'replyToType', 'createdAt', 'editedAt', 'updatedAt']) &&
           existsAfter(/databases/$(database)/documents/groups/$(groupId)) &&
           getAfter(/databases/$(database)/documents/groups/$(groupId)).data.memberIds == incoming().memberIds;
 

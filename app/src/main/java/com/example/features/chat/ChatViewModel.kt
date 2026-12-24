@@ -6,6 +6,9 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.core.common.NetworkMonitor
 import com.example.core.common.extractFirestoreRootError
+import com.example.core.storage.ChatMediaArchive
+import com.example.core.storage.DownloadResult
+import com.example.core.storage.FileDownloader
 import com.example.data.attachment.AttachmentProcessor
 import com.example.data.attachment.PreparedAttachment
 import com.example.data.local.GroupEntity
@@ -17,8 +20,10 @@ import com.example.data.repository.UserRepository
 import com.example.domain.model.ChatMessage
 import com.example.domain.model.ChatRouteArgs
 import com.example.domain.model.ChatType
+import com.example.domain.model.MessageType
 import com.example.domain.model.MessageUiModel
 import com.example.domain.model.PublicProfile
+import com.example.domain.model.ReplyTarget
 import com.example.domain.model.UiState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -39,6 +44,8 @@ class ChatViewModel(
     private val userRepository: UserRepository,
     private val offlineSyncEngine: OfflineSyncEngine,
     private val attachmentProcessor: AttachmentProcessor,
+    private val chatMediaArchive: ChatMediaArchive,
+    private val fileDownloader: FileDownloader,
     networkMonitor: NetworkMonitor,
     private val currentUserId: String,
     val routeArgs: ChatRouteArgs,
@@ -77,6 +84,9 @@ class ChatViewModel(
     private val _editingMessage = MutableStateFlow<ChatMessage?>(null)
     val editingMessage: StateFlow<ChatMessage?> = _editingMessage.asStateFlow()
 
+    private val _replyingToMessage = MutableStateFlow<ReplyTarget?>(null)
+    val replyingToMessage: StateFlow<ReplyTarget?> = _replyingToMessage.asStateFlow()
+
     private val _pendingAttachment = MutableStateFlow<PreparedAttachment?>(null)
     val pendingAttachment: StateFlow<PreparedAttachment?> = _pendingAttachment.asStateFlow()
 
@@ -85,6 +95,12 @@ class ChatViewModel(
 
     private val _errorBanner = MutableStateFlow<String?>(null)
     val errorBanner: StateFlow<String?> = _errorBanner.asStateFlow()
+
+    private val _snackbarMessage = MutableStateFlow<String?>(null)
+    val snackbarMessage: StateFlow<String?> = _snackbarMessage.asStateFlow()
+
+    private val _pendingSafDownload = MutableStateFlow<DownloadResult.NeedsSafPicker?>(null)
+    val pendingSafDownload: StateFlow<DownloadResult.NeedsSafPicker?> = _pendingSafDownload.asStateFlow()
 
     private val _displayLimit = MutableStateFlow(INITIAL_PAGE_SIZE)
     private val _isLoadingOlder = MutableStateFlow(false)
@@ -113,6 +129,7 @@ class ChatViewModel(
 
     init {
         viewModelScope.launch {
+            chatRepository.restoreArchivedChatMessages(currentUserId, routeArgs.chatId)
             chatRepository.clearUnread(routeArgs.chatId)
         }
         viewModelScope.launch {
@@ -198,6 +215,7 @@ class ChatViewModel(
 
     fun startEditing(message: ChatMessage) {
         _pendingAttachment.value = null
+        _replyingToMessage.value = null
         _editingMessage.value = message
         _draftText.value = message.text
     }
@@ -207,12 +225,96 @@ class ChatViewModel(
         _draftText.value = ""
     }
 
+    fun startReplying(message: ChatMessage, resolvedSenderName: String) {
+        if (message.deleted || message.messageId.isBlank()) return
+        if (_editingMessage.value != null) {
+            _editingMessage.value = null
+            _draftText.value = ""
+        }
+        val senderName = if (message.senderId == currentUserId) {
+            _myProfile.value?.displayName?.ifBlank { _myProfile.value?.username.orEmpty() }
+                ?.takeIf { it.isNotBlank() }
+                ?: message.senderName.ifBlank { resolvedSenderName }
+        } else {
+            resolvedSenderName.ifBlank { message.senderName.ifBlank { "Member" } }
+        }
+        val preview = when {
+            message.text.isNotBlank() -> message.text.take(240)
+            message.resolvedType() == MessageType.IMAGE -> "Photo"
+            else -> "File: ${message.attachmentName.ifBlank { "Attachment" }.take(120)}"
+        }
+        _replyingToMessage.value = ReplyTarget(
+            messageId = message.messageId,
+            senderId = message.senderId,
+            senderName = senderName.take(80),
+            previewText = preview,
+            messageType = message.resolvedType().name,
+        )
+    }
+
+    fun cancelReplying() {
+        _replyingToMessage.value = null
+    }
+
     fun clearPendingAttachment() {
         _pendingAttachment.value = null
     }
 
     fun dismissError() {
         _errorBanner.value = null
+    }
+
+    fun clearSnackbar() {
+        _snackbarMessage.value = null
+    }
+
+    fun clearPendingSafDownload() {
+        _pendingSafDownload.value = null
+    }
+
+    fun downloadMessageAttachment(message: ChatMessage) {
+        if (message.deleted) return
+        val isImage = message.resolvedType() == MessageType.IMAGE
+        viewModelScope.launch {
+            val localFile = chatMediaArchive.findLocalMediaFile(
+                userId = currentUserId,
+                messageId = message.messageId,
+                originalName = message.attachmentName,
+                isImage = isImage,
+            )
+            when (
+                val result = fileDownloader.downloadAttachment(
+                    displayName = message.attachmentName,
+                    mimeType = message.attachmentMimeType,
+                    isImage = isImage,
+                    localFile = localFile,
+                    remoteUrl = message.attachmentUrl,
+                    thumbnailBase64 = message.attachmentThumbBase64,
+                )
+            ) {
+                is DownloadResult.Saved -> {
+                    _snackbarMessage.value = "Saved to ${result.locationLabel}"
+                }
+                is DownloadResult.NeedsSafPicker -> {
+                    _pendingSafDownload.value = result
+                }
+                is DownloadResult.Error -> {
+                    _snackbarMessage.value = result.message
+                }
+            }
+        }
+    }
+
+    fun completeSafDownload(uri: Uri) {
+        val pending = _pendingSafDownload.value ?: return
+        _pendingSafDownload.value = null
+        viewModelScope.launch {
+            when (val result = fileDownloader.writeSourceToSafUri(uri, pending.suggestedName, pending.source)) {
+                is DownloadResult.Saved -> _snackbarMessage.value = "Saved ${result.displayName}"
+                is DownloadResult.Error -> _snackbarMessage.value = result.message
+                is DownloadResult.NeedsSafPicker -> Unit
+            }
+        }
     }
 
     fun onImagePicked(uri: Uri) {
@@ -260,10 +362,11 @@ class ChatViewModel(
 
         if (text.isEmpty() && attachment == null) return
 
-        // Clear composer immediately; Room outbox makes it durable before touching network
+        val replyTarget = _replyingToMessage.value
+        // Clear composer immediately without locking the send button; users can send rapidly.
         _draftText.value = ""
         _pendingAttachment.value = null
-        _isSending.value = true
+        _replyingToMessage.value = null
 
         viewModelScope.launch {
             val peer = _peerProfile.value
@@ -286,16 +389,16 @@ class ChatViewModel(
                 myProfile = _myProfile.value,
                 text = text,
                 attachment = attachment,
+                replyTo = replyTarget,
             ).onSuccess {
-                _isSending.value = false
                 // Dispatch on engine SupervisorJob scope so leaving ChatScreen never cancels the send
                 if (isOnline.value) {
                     offlineSyncEngine.requestFlush()
                 }
             }.onFailure { error ->
-                _isSending.value = false
                 _draftText.value = text
                 _pendingAttachment.value = attachment
+                _replyingToMessage.value = replyTarget
                 _errorBanner.value = error.localizedMessage ?: "Failed to queue message locally."
             }
         }

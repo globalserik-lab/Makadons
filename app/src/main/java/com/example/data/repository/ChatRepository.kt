@@ -2,6 +2,7 @@ package com.example.data.repository
 
 import com.example.core.common.OperationType
 import com.example.core.common.handleFirestoreError
+import com.example.core.storage.ChatMediaArchive
 import com.example.data.attachment.PreparedAttachment
 import com.example.data.local.ConversationEntity
 import com.example.data.local.MakadonDao
@@ -14,6 +15,7 @@ import com.example.domain.model.MessageStatus
 import com.example.domain.model.MessageType
 import com.example.domain.model.MessageUiModel
 import com.example.domain.model.PublicProfile
+import com.example.domain.model.ReplyTarget
 import com.example.domain.model.UserConversation
 import com.example.domain.model.buildChatId
 import com.example.domain.model.sortedParticipants
@@ -25,26 +27,31 @@ import com.google.firebase.firestore.DocumentReference
 import com.google.firebase.firestore.DocumentSnapshot.ServerTimestampBehavior
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.MetadataChanges
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 import java.util.UUID
 
 /**
- * Local-First ChatRepository (v0.2.0).
+ * Local-First ChatRepository (v0.2.2).
  * Room SQLite (`MakadonDao`) is the single source of truth rendered by the UI.
  * Cloud Firestore synchronizes changes incrementally and receives queued outbox writes.
+ * ChatMediaArchive mirrors conversations & messages under `Android/media/<pkg>/Makadon/`.
  */
 class ChatRepository(
     private val db: FirebaseFirestore,
     private val dao: MakadonDao,
     private val auth: FirebaseAuth = Firebase.auth,
+    private val archive: ChatMediaArchive? = null,
 ) {
     private fun requireUserId(): String =
         auth.currentUser?.uid
@@ -67,6 +74,20 @@ class ChatRepository(
 
     suspend fun getOldestLocalMessageTimestampMillis(chatId: String): Long? =
         dao.getOldestMessage(chatId)?.createdAtMillis?.takeIf { it > 0L }
+
+    suspend fun restoreArchivedConversations(userId: String) {
+        val archived = archive?.loadArchivedConversations(userId).orEmpty()
+        if (archived.isNotEmpty()) {
+            dao.insertConversationsIfAbsent(archived)
+        }
+    }
+
+    suspend fun restoreArchivedChatMessages(userId: String, chatId: String) {
+        val archived = archive?.loadArchivedChatMessages(userId, chatId).orEmpty()
+        if (archived.isNotEmpty()) {
+            dao.insertMessagesIfAbsent(archived)
+        }
+    }
 
     // ---- Firestore -> Room Sync Streams ----
     fun syncConversationsFromCloud(
@@ -109,10 +130,15 @@ class ChatRepository(
                     dao.upsertConversations(entities)
                     dao.pruneConversationsNotIn(userId, entities.map { it.chatId })
                 } else {
-                    dao.clearConversationsForUser(userId)
+                    // Only clear if we didn't have offline cached rows or server genuinely returned empty
+                    if (!snapshot.metadata.isFromCache) {
+                        dao.clearConversationsForUser(userId)
+                    }
                 }
+                archive?.scheduleSaveConversations(userId) { dao.getAllConversationsForUser(userId) }
                 onSnapshot(remoteList)
             }
+            .flowOn(Dispatchers.IO)
             .catch { error ->
                 if (auth.currentUser?.uid == userId) {
                     handleFirestoreError(error, OperationType.LIST, "userChats/$userId/conversations")
@@ -132,15 +158,18 @@ class ChatRepository(
             .limit(pageSize)
             .snapshots(MetadataChanges.INCLUDE)
             .map { querySnapshot ->
-                val toUpsert = mutableListOf<MessageEntity>()
+                val pendingIds = dao.getOutboxMessageIdsForChat(chatId).toSet()
+                val toUpsert = ArrayList<MessageEntity>(querySnapshot.documents.size)
                 val serverMessages = mutableListOf<ChatMessage>()
+                val syncedOutboxIds = mutableListOf<String>()
+
                 querySnapshot.documents.forEach { doc ->
                     val message = doc.toObject(ChatMessage::class.java, ServerTimestampBehavior.ESTIMATE)
                         ?: return@forEach
                     val msgId = doc.id
-                    val pendingLocal = dao.getOutboxMessage(msgId)
+                    val isInOutbox = msgId in pendingIds
                     val hasPending = doc.metadata.hasPendingWrites()
-                    val localState = if (pendingLocal != null && hasPending) "SENDING" else "SYNCED"
+                    val localState = if (isInOutbox && hasPending) "SENDING" else "SYNCED"
 
                     toUpsert.add(
                         MessageEntity(
@@ -162,6 +191,11 @@ class ChatRepository(
                             attachmentSizeBytes = message.attachmentSizeBytes,
                             attachmentUrl = message.attachmentUrl,
                             attachmentThumbBase64 = message.attachmentThumbBase64,
+                            replyToMessageId = message.replyToMessageId,
+                            replyToSenderId = message.replyToSenderId,
+                            replyToSenderName = message.replyToSenderName,
+                            replyToText = message.replyToText,
+                            replyToType = message.replyToType,
                             createdAtMillis = message.createdAt?.toDate()?.time ?: System.currentTimeMillis(),
                             deliveredAtMillis = message.deliveredAt?.toDate()?.time ?: 0L,
                             readAtMillis = message.readAt?.toDate()?.time ?: 0L,
@@ -171,18 +205,19 @@ class ChatRepository(
                     )
                     if (!hasPending) {
                         serverMessages.add(message.copy(messageId = msgId))
-                        if (pendingLocal != null) {
-                            dao.removeOutboxMessage(msgId)
-                        }
+                        if (isInOutbox) syncedOutboxIds.add(msgId)
                     }
                 }
                 if (toUpsert.isNotEmpty()) {
                     dao.upsertMessages(toUpsert)
+                    syncedOutboxIds.forEach { dao.removeOutboxMessage(it) }
+                    archive?.scheduleSaveChat(currentUserId, chatId) { dao.getAllMessagesForChat(chatId) }
                 }
                 if (serverMessages.isNotEmpty()) {
                     onIncomingLoaded(serverMessages)
                 }
             }
+            .flowOn(Dispatchers.IO)
             .catch { error ->
                 if (auth.currentUser?.uid == currentUserId) {
                     handleFirestoreError(error, OperationType.LIST, "chats/$chatId/messages")
@@ -227,6 +262,11 @@ class ChatRepository(
                     attachmentSizeBytes = message.attachmentSizeBytes,
                     attachmentUrl = message.attachmentUrl,
                     attachmentThumbBase64 = message.attachmentThumbBase64,
+                    replyToMessageId = message.replyToMessageId,
+                    replyToSenderId = message.replyToSenderId,
+                    replyToSenderName = message.replyToSenderName,
+                    replyToText = message.replyToText,
+                    replyToType = message.replyToType,
                     createdAtMillis = message.createdAt?.toDate()?.time ?: 0L,
                     deliveredAtMillis = message.deliveredAt?.toDate()?.time ?: 0L,
                     readAtMillis = message.readAt?.toDate()?.time ?: 0L,
@@ -257,6 +297,7 @@ class ChatRepository(
         myProfile: PublicProfile?,
         text: String,
         attachment: PreparedAttachment? = null,
+        replyTo: ReplyTarget? = null,
     ): Result<String> {
         return try {
             val senderUid = requireUserId()
@@ -293,6 +334,11 @@ class ChatRepository(
                 attachmentMimeType = attachment?.mimeType.orEmpty(),
                 attachmentSizeBytes = attachment?.sizeBytes ?: 0L,
                 attachmentThumbBase64 = attachment?.thumbnailBase64.orEmpty(),
+                replyToMessageId = replyTo?.messageId.orEmpty(),
+                replyToSenderId = replyTo?.senderId.orEmpty(),
+                replyToSenderName = replyTo?.senderName.orEmpty().take(80),
+                replyToText = replyTo?.previewText.orEmpty().take(500),
+                replyToType = if (replyTo != null) MessageType.fromRaw(replyTo.messageType).name else "",
                 createdAtMillis = now,
                 updatedAtMillis = now,
             )
@@ -314,6 +360,11 @@ class ChatRepository(
                 attachmentMimeType = attachment?.mimeType.orEmpty(),
                 attachmentSizeBytes = attachment?.sizeBytes ?: 0L,
                 attachmentThumbBase64 = attachment?.thumbnailBase64.orEmpty(),
+                replyToMessageId = replyTo?.messageId.orEmpty(),
+                replyToSenderId = replyTo?.senderId.orEmpty(),
+                replyToSenderName = replyTo?.senderName.orEmpty().take(80),
+                replyToText = replyTo?.previewText.orEmpty().take(500),
+                replyToType = if (replyTo != null) MessageType.fromRaw(replyTo.messageType).name else "",
                 createdAtMillis = now,
                 status = "PENDING",
             )
@@ -324,31 +375,34 @@ class ChatRepository(
                 else -> "File: ${attachment?.name.orEmpty().take(120)}"
             }
 
-            dao.upsertMessage(messageEntity)
-            dao.enqueueOutboxIfAbsent(outboxEntity)
+            if (attachment != null) {
+                if (attachment.isImage && attachment.thumbnailBase64.isNotBlank()) {
+                    archive?.scheduleSaveImagePreview(senderUid, messageId, attachment.thumbnailBase64)
+                } else if (attachment.localStagedFilePath.isNotBlank()) {
+                    archive?.adoptStagedFile(senderUid, messageId, attachment.name, attachment.localStagedFilePath)
+                }
+            }
 
-            val existingConv = dao.getConversation(chatId)
-            dao.upsertConversation(
-                (existingConv ?: ConversationEntity(
-                    chatId = chatId,
-                    userId = senderUid,
-                    chatType = chatType.name,
-                    peerId = peerId,
-                    displayName = peerDisplayName.ifBlank { peerUsername },
-                    subtitle = if (chatType == ChatType.GROUP) "Group" else "@$peerUsername",
-                    photoUrl = peerPhotoUrl,
-                    memberCount = if (chatType == ChatType.GROUP) 2 else 2,
-                )).copy(
-                    lastMessageText = preview,
-                    lastMessageSenderId = senderUid,
-                    lastMessageSenderName = senderName,
-                    lastMessageType = messageType.name,
-                    lastMessageStatus = MessageStatus.PENDING.name,
-                    lastMessageAtMillis = now,
-                    unreadCount = 0L,
-                    updatedAtMillis = now,
-                )
+            dao.enqueueOutgoingAtomic(
+                message = messageEntity,
+                outbox = outboxEntity,
+                chatId = chatId,
+                userId = senderUid,
+                chatType = chatType.name,
+                peerId = peerId,
+                displayName = peerDisplayName.ifBlank { peerUsername },
+                subtitle = if (chatType == ChatType.GROUP) "Group" else "@$peerUsername",
+                photoUrl = peerPhotoUrl,
+                preview = preview,
+                senderId = senderUid,
+                senderName = senderName,
+                messageType = messageType.name,
+                status = MessageStatus.PENDING.name,
+                now = now,
             )
+
+            archive?.scheduleSaveChat(senderUid, chatId) { dao.getAllMessagesForChat(chatId) }
+            archive?.scheduleSaveConversations(senderUid) { dao.getAllConversationsForUser(senderUid) }
 
             Result.success(messageId)
         } catch (e: CancellationException) {
@@ -368,7 +422,9 @@ class ChatRepository(
         senderPhotoUrl: String,
         text: String,
         attachment: PreparedAttachment? = null,
+        replyTo: ReplyTarget? = null,
         explicitMessageId: String,
+        isRetry: Boolean = false,
     ): Result<Unit> {
         val currentUid = auth.currentUser?.uid
         val chatId = if (currentUid != null) buildChatId(currentUid, peerId) else "unknown"
@@ -398,14 +454,22 @@ class ChatRepository(
             val peerInboxRef = db.collection("userChats").document(peerId)
                 .collection("conversations").document(resolvedChatId)
 
-            // Idempotency guard: if the PythonAnywhere relay already committed this messageId
-            // before an HTTP timeout/drop, skip re-writing and avoid double-incrementing unreadCount.
-            if (existsBestEffort(messageRef)) {
+            // Fast-path: skip extra network round trips on first attempt when we already know
+            // the conversation exists locally (cuts send latency from 4 RTTs down to 1 RTT).
+            if (isRetry && existsBestEffort(messageRef)) {
                 return Result.success(Unit)
             }
 
-            val chatExists = existsBestEffort(chatRef)
-            val senderInboxExists = existsBestEffort(senderInboxRef)
+            val knownLocalConv = dao.getConversation(resolvedChatId) != null
+            val hasCachedChat = knownLocalConv || existsInCacheOnly(chatRef)
+            var chatExists = if (hasCachedChat) true else existsBestEffort(chatRef)
+            var senderInboxExists = if (knownLocalConv || existsInCacheOnly(senderInboxRef)) {
+                true
+            } else if (!chatExists) {
+                false
+            } else {
+                existsBestEffort(senderInboxRef)
+            }
 
             val myUsername = "user_${senderUid.takeLast(4)}"
             val messagePayload = buildMap<String, Any> {
@@ -425,6 +489,13 @@ class ChatRepository(
                     if (attachment.thumbnailBase64.isNotBlank() && attachment.thumbnailBase64.length <= 120_000) {
                         put("attachmentThumbBase64", attachment.thumbnailBase64)
                     }
+                }
+                if (replyTo != null && replyTo.messageId.isNotBlank()) {
+                    put("replyToMessageId", replyTo.messageId.take(128))
+                    put("replyToSenderId", replyTo.senderId.take(128))
+                    put("replyToSenderName", replyTo.senderName.take(80))
+                    put("replyToText", replyTo.previewText.take(500))
+                    put("replyToType", MessageType.fromRaw(replyTo.messageType).name)
                 }
                 put("createdAt", FieldValue.serverTimestamp())
                 put("updatedAt", FieldValue.serverTimestamp())
@@ -547,12 +618,12 @@ class ChatRepository(
 
             try {
                 commitDirectBatch(createPeerInbox = !chatExists)
-            } catch (e: com.google.firebase.firestore.FirebaseFirestoreException) {
-                if (chatExists &&
-                    e.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.NOT_FOUND &&
-                    (e.message?.contains(peerId) == true || e.message?.contains("userChats") == true)
-                ) {
-                    // Peer previously removed their conversation inbox row; re-create atomically
+            } catch (e: FirebaseFirestoreException) {
+                if (e.code == FirebaseFirestoreException.Code.NOT_FOUND) {
+                    val serverChatExists = existsBestEffort(chatRef)
+                    val serverSenderInboxExists = existsBestEffort(senderInboxRef)
+                    chatExists = serverChatExists
+                    senderInboxExists = serverSenderInboxExists
                     commitDirectBatch(createPeerInbox = true)
                 } else {
                     throw e
@@ -764,15 +835,18 @@ class ChatRepository(
         }
     }
 
+    private suspend fun existsInCacheOnly(ref: DocumentReference): Boolean =
+        try {
+            ref.get(Source.CACHE).await().exists()
+        } catch (_: Exception) {
+            false
+        }
+
     private suspend fun existsBestEffort(ref: DocumentReference): Boolean {
         return try {
             ref.get(Source.DEFAULT).await().exists()
         } catch (_: Exception) {
-            try {
-                ref.get(Source.CACHE).await().exists()
-            } catch (_: Exception) {
-                false
-            }
+            existsInCacheOnly(ref)
         }
     }
 
@@ -816,6 +890,11 @@ class ChatRepository(
             attachmentSizeBytes = attachmentSizeBytes,
             attachmentUrl = attachmentUrl,
             attachmentThumbBase64 = attachmentThumbBase64,
+            replyToMessageId = replyToMessageId,
+            replyToSenderId = replyToSenderId,
+            replyToSenderName = replyToSenderName,
+            replyToText = replyToText,
+            replyToType = replyToType,
             createdAt = createdAtMillis.toTimestampOrNull(),
             deliveredAt = deliveredAtMillis.toTimestampOrNull(),
             readAt = readAtMillis.toTimestampOrNull(),

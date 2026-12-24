@@ -32,11 +32,17 @@ interface MakadonDao {
     @Query("SELECT * FROM conversations WHERE chatId = :chatId LIMIT 1")
     suspend fun getConversation(chatId: String): ConversationEntity?
 
+    @Query("SELECT * FROM conversations WHERE userId = :userId ORDER BY pinned DESC, lastMessageAtMillis DESC, updatedAtMillis DESC")
+    suspend fun getAllConversationsForUser(userId: String): List<ConversationEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertConversation(entity: ConversationEntity)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertConversations(entities: List<ConversationEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertConversationsIfAbsent(entities: List<ConversationEntity>)
 
     @Query("UPDATE conversations SET unreadCount = 0 WHERE chatId = :chatId")
     suspend fun clearConversationUnread(chatId: String)
@@ -78,11 +84,17 @@ interface MakadonDao {
     @Query("SELECT * FROM messages WHERE chatId = :chatId ORDER BY createdAtMillis ASC, messageId ASC LIMIT 1")
     suspend fun getOldestMessage(chatId: String): MessageEntity?
 
+    @Query("SELECT * FROM messages WHERE chatId = :chatId ORDER BY createdAtMillis ASC, messageId ASC")
+    suspend fun getAllMessagesForChat(chatId: String): List<MessageEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertMessage(entity: MessageEntity)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertMessages(entities: List<MessageEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertMessagesIfAbsent(entities: List<MessageEntity>)
 
     @Query(
         """
@@ -183,6 +195,53 @@ interface MakadonDao {
     suspend fun resetStuckSendingMessages() {
         resetStuckOutboxSending()
         resetStuckMessagesSending()
+    }
+
+    @Query("SELECT messageId FROM outbox_messages WHERE chatId = :chatId")
+    suspend fun getOutboxMessageIdsForChat(chatId: String): List<String>
+
+    @Transaction
+    suspend fun enqueueOutgoingAtomic(
+        message: MessageEntity,
+        outbox: OutboxMessageEntity,
+        chatId: String,
+        userId: String,
+        chatType: String,
+        peerId: String,
+        displayName: String,
+        subtitle: String,
+        photoUrl: String,
+        preview: String,
+        senderId: String,
+        senderName: String,
+        messageType: String,
+        status: String,
+        now: Long,
+    ) {
+        upsertMessage(message)
+        enqueueOutboxIfAbsent(outbox)
+        val existingConv = getConversation(chatId)
+        upsertConversation(
+            (existingConv ?: ConversationEntity(
+                chatId = chatId,
+                userId = userId,
+                chatType = chatType,
+                peerId = peerId,
+                displayName = displayName,
+                subtitle = subtitle,
+                photoUrl = photoUrl,
+                memberCount = 2,
+            )).copy(
+                lastMessageText = preview,
+                lastMessageSenderId = senderId,
+                lastMessageSenderName = senderName,
+                lastMessageType = messageType,
+                lastMessageStatus = status,
+                lastMessageAtMillis = now,
+                unreadCount = 0L,
+                updatedAtMillis = now,
+            )
+        )
     }
 
     @Query("DELETE FROM outbox_messages WHERE messageId = :messageId")

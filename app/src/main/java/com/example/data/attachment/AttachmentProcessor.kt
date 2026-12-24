@@ -6,9 +6,14 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Base64
+import android.util.LruCache
+import com.example.core.storage.ChatMediaArchive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
 import kotlin.math.max
 
 data class PreparedAttachment(
@@ -17,6 +22,7 @@ data class PreparedAttachment(
     val sizeBytes: Long,
     val thumbnailBase64: String = "",
     val isImage: Boolean = false,
+    val localStagedFilePath: String = "",
 )
 
 class AttachmentProcessor(private val context: Context) {
@@ -61,22 +67,93 @@ class AttachmentProcessor(private val context: Context) {
     suspend fun prepareFile(uri: Uri): Result<PreparedAttachment> = withContext(Dispatchers.IO) {
         runCatching {
             val meta = readMetadata(uri, fallbackName = "attachment", fallbackMime = "application/octet-stream")
+            val safeName = ChatMediaArchive.sanitizeFileName(meta.first, "attachment")
+            var copiedBytes = 0L
+            var stagedPath = ""
+
+            runCatching {
+                val stagingDir = File(context.cacheDir, "staged_attachments").apply {
+                    if (!exists()) mkdirs()
+                }
+                val target = File(stagingDir, "${UUID.randomUUID()}_$safeName")
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(target).use { out ->
+                        val buf = ByteArray(DEFAULT_BUFFER_SIZE)
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            copiedBytes += read
+                            if (copiedBytes > ChatMediaArchive.MAX_ARCHIVED_FILE_BYTES) {
+                                target.delete()
+                                error("File exceeds 50 MB limit")
+                            }
+                            out.write(buf, 0, read)
+                        }
+                        out.flush()
+                    }
+                }
+                if (target.exists() && target.length() > 0L) {
+                    stagedPath = target.absolutePath
+                }
+            }
+
+            val resolvedSize = when {
+                meta.third > 0L -> meta.third.coerceIn(0L, ChatMediaArchive.MAX_ARCHIVED_FILE_BYTES)
+                else -> copiedBytes.coerceIn(0L, ChatMediaArchive.MAX_ARCHIVED_FILE_BYTES)
+            }
+
             PreparedAttachment(
                 name = meta.first.take(200),
                 mimeType = meta.second.take(120),
-                sizeBytes = meta.third.coerceIn(0L, 52_428_800L),
+                sizeBytes = resolvedSize,
                 thumbnailBase64 = "",
                 isImage = false,
+                localStagedFilePath = stagedPath,
             )
+        }
+    }
+
+    fun getCachedThumbnail(base64: String): Bitmap? {
+        if (base64.isBlank()) return null
+        return thumbnailCache.get(cacheKey(base64))
+    }
+
+    suspend fun decodeThumbnailCached(base64: String): Bitmap? {
+        if (base64.isBlank()) return null
+        val key = cacheKey(base64)
+        thumbnailCache.get(key)?.let { return it }
+        return withContext(Dispatchers.Default) {
+            decodeThumbnail(base64)?.also { bitmap ->
+                thumbnailCache.put(key, bitmap)
+            }
         }
     }
 
     fun decodeThumbnail(base64: String): Bitmap? {
         if (base64.isBlank()) return null
+        val key = cacheKey(base64)
+        thumbnailCache.get(key)?.let { return it }
         return runCatching {
             val bytes = Base64.decode(base64, Base64.NO_WRAP)
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-        }.getOrNull()
+        }.getOrNull()?.also { bitmap ->
+            thumbnailCache.put(key, bitmap)
+        }
+    }
+
+    companion object {
+        private const val CACHE_BYTES = 16 * 1024 * 1024
+
+        private val thumbnailCache = object : LruCache<String, Bitmap>(CACHE_BYTES) {
+            override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount.coerceAtLeast(1)
+        }
+
+        private fun cacheKey(base64: String): String =
+            "${base64.length}_${base64.hashCode()}_${base64.take(16)}"
+
+        internal fun clearCacheForTests() {
+            thumbnailCache.evictAll()
+        }
     }
 
     private fun readMetadata(
