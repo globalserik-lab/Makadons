@@ -398,6 +398,12 @@ class ChatRepository(
             val peerInboxRef = db.collection("userChats").document(peerId)
                 .collection("conversations").document(resolvedChatId)
 
+            // Idempotency guard: if the PythonAnywhere relay already committed this messageId
+            // before an HTTP timeout/drop, skip re-writing and avoid double-incrementing unreadCount.
+            if (existsBestEffort(messageRef)) {
+                return Result.success(Unit)
+            }
+
             val chatExists = existsBestEffort(chatRef)
             val senderInboxExists = existsBestEffort(senderInboxRef)
             val peerInboxExists = existsBestEffort(peerInboxRef)

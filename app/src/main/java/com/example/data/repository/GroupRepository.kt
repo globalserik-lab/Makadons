@@ -344,6 +344,12 @@ class GroupRepository(
             }
 
             val msgRef = groupRef.collection("messages").document(messageId)
+            // Idempotency guard: skip duplicate batch if relay already wrote this messageId
+            val alreadyExists = runCatching { msgRef.get().await().exists() }.getOrDefault(false)
+            if (alreadyExists) {
+                return Result.success(Unit)
+            }
+
             val batch = db.batch()
             batch.set(
                 msgRef,

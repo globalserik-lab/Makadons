@@ -1,21 +1,22 @@
-# MAKADON MESSENGER (v0.2.0) — Setup, Architecture & Build Guide
+# MAKADON MESSENGER (v0.2.2) — Setup, Architecture & Build Guide
 
-## 1. Architecture Overview (Local-First)
-Makadon v0.2.0 is a native Android messenger built with **Kotlin, Jetpack Compose, Material 3, Room (SQLite), Cloud Firestore, and Google Sign-In (Credential Manager)**.
+## 1. Architecture Overview (Local-First + Built-In HTTPS Relay)
+Makadon v0.2.2 is a native Android messenger built with **Kotlin, Jetpack Compose, Material 3, Room (SQLite), Cloud Firestore, Google Sign-In (Credential Manager), and a built-in PythonAnywhere HTTPS long-polling relay (`https://SerikGlobalMaka.pythonanywhere.com`)**.
 
 Package structure (`app/src/main/java/com/example/`):
 - `core/common/` — `FirestoreErrorHandler`, `NetworkMonitor`, `NotificationHelper` (deep-links for Direct & Group chats), `TimeFormatters`
-- `core/datastore/` — `ThemePreferences` (local theme mode & bubble density)
+- `core/datastore/` — `ThemePreferences` (local theme mode & bubble density), `RelayPreferences` (relay enable toggle & strict `https://` base URL validation)
 - `core/ui/components/` — `MakadonAvatar` (remote photo + Base64 group avatar thumbnails + group badge), `MessageStatusIcon` (`PENDING`/`SENDING`/`SENT`/`DELIVERED`/`READ`/`FAILED`), `EmptyStateView`
 - `domain/model/` — Firestore-safe `@Keep @IgnoreExtraProperties` models (`PrivateUser`, `PublicProfile`, `ContactEntry`, `ChatSummary`, `ChatMessage`, `GroupDoc`, `GroupMessageDoc`, `UserConversation`, `ChatType`, `ChatFilter`)
 - `data/local/` — Room Local-First database:
   - `Entities.kt` — `ConversationEntity`, `MessageEntity`, `GroupEntity`, `GroupMemberEntity`, `OutboxMessageEntity`
   - `MakadonDao.kt` — reactive `Flow` queries for conversations (All/Direct/Groups), paginated messages, group metadata/members, and durable FIFO outbox queue
   - `MakadonDatabase.kt` — singleton SQLite database (`makadon_local_v2.db`)
-  - `OfflineSyncEngine.kt` — `Mutex`-guarded background outbox processor that drains FIFO on reconnect with retry cap and permanent-error detection
-- `data/repository/` — `AuthRepository`, `UserRepository`, `ChatRepository` (Local-First), `GroupRepository` (Local-First + Firestore atomic batches)
+  - `OfflineSyncEngine.kt` — `Mutex`-guarded background outbox processor with single-source-of-truth routing (relay first when enabled, direct Firestore fallback on transient unavailability, permanent `FAILED` on server rejection) and HTTPS long-poll event loop
+- `data/relay/` — `RelayClient.kt` (OkHttp TLS client for `/health`, `/api/v1/messages/send`, `/api/v1/events/poll`)
+- `data/repository/` — `AuthRepository`, `UserRepository`, `ChatRepository` (Local-First + idempotent send), `GroupRepository` (Local-First + Firestore atomic batches + idempotent send)
 - `data/attachment/` — `AttachmentProcessor` (zero-permission Photo Picker & SAF document reader)
-- `features/` — `auth`, `chats` (filters + New Direct/Group bottom sheet), `chat` (redesigned grouped bubbles + scroll-to-bottom + group sender headers + pending/retry states), `groups` (`CreateGroupScreen`, `GroupInfoScreen`), `contacts`, `search`, `profile`, `settings`
+- `features/` — `auth`, `chats` (filters + New Direct/Group bottom sheet), `chat` (redesigned grouped bubbles + scroll-to-bottom + group sender headers + pending/retry states), `groups` (`CreateGroupScreen`, `GroupInfoScreen`), `contacts`, `search`, `profile`, `settings` (including PythonAnywhere HTTPS Relay card)
 
 > **Note:** Channels are intentionally NOT part of the database schema or UI.
 
@@ -69,10 +70,23 @@ Cloud Firestore and Google Sign-In are provisioned automatically in AI Studio. T
 - Makadon currently embeds compact compressed JPEG previews in Firestore (well below the 1 MB document limit) plus file metadata.
 - For arbitrary large files/videos, enable **Firebase Storage** in the Firebase Console, add `firebase-storage`, configure Storage Security Rules aligned with `chats/{chatId}` / `groups/{groupId}` members, and save download URLs to `attachmentUrl`.
 
-## 6. Build & Test Instructions
+## 6. PythonAnywhere HTTPS Relay (v0.2.2 — Built-In Default)
+A separate Flask relay backend lives in `pythonanywhere_backend/`.
+- **Built-in default URL:** `https://SerikGlobalMaka.pythonanywhere.com` is pre-configured automatically on fresh installs — no manual URL entry is required.
+- **Automatic startup check:** When online, `OfflineSyncEngine` calls `/health`; if the server responds `ok` with `firestoreConfigured: true`, the relay enables automatically for new installations (respecting any manual disable toggle in **Settings → Message Relay**). You can override the URL for testing or tap **Reset to Built-in Default**.
+- **Responsibility split:** Firebase continues to own Google Sign-In/Auth, user profiles, contacts, group membership/roles, and permanent Firestore history. The PythonAnywhere server handles **only** message transport and live event fan-out.
+- **Transport honesty:** Standard PythonAnywhere WSGI plans do **not** support native persistent WebSockets. This relay uses bounded **HTTPS long-polling** (`GET /api/v1/events/poll?cursor=<n>&timeout=10`).
+- **Single source of truth (zero double-write):** When enabled, Android sends each outgoing message only to the relay with `Authorization: Bearer <Firebase ID Token>`. The relay verifies the token, checks chat/group membership, writes Firestore once inside a transaction (idempotent by `messageId`), and publishes the event. Server rejections (`400`/`401`/`403`/`404`/`409`/`413`) mark `FAILED` immediately; transient unavailability (`timeout`, `429`, `5xx`) falls back cleanly to direct Firestore with the same `messageId`.
+- **Full setup & env vars:** See `pythonanywhere_backend/README_PYTHONANYWHERE.md`. Never place the Firebase Service Account key in the APK or Git.
+
+## 7. Build & Test Instructions
 ```bash
-# Run Room Local-First & unit tests (Robolectric)
+# Run Room Local-First, Relay & unit tests (Robolectric)
 ./gradlew :app:testDebugUnitTest
+
+# Run Python backend syntax check (and unit tests inside PythonAnywhere venv with requirements.txt)
+python3 -m py_compile pythonanywhere_backend/app.py pythonanywhere_backend/test_backend.py
+python3 -m unittest pythonanywhere_backend/test_backend.py
 
 # Run Firestore Security Rules tests (requires emulator on port 8085)
 FIRESTORE_EMULATOR_HOST="127.0.0.1:8085" node --test firestore.test.js

@@ -1,7 +1,7 @@
 <resources>
     <string name="app_name">Makadon</string>
     <string name="brand_full_name">Makadon Messenger</string>
-    <string name="app_version_label">Version 0.2.0</string>
+    <string name="app_version_label">Version 0.2.2</string>
     <string name="auth_tagline">Private, reliable cloud messaging built for every connection.</string>
     <string name="auth_sign_in_google">Sign in with Google</string>
     <string name="auth_feature_sync_title">Server-Backed Delivery</string>

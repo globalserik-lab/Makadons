@@ -58,10 +58,12 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.core.common.NetworkMonitor
 import com.example.core.common.NotificationHelper
+import com.example.core.datastore.RelayPreferences
 import com.example.core.datastore.ThemePreferences
 import com.example.data.attachment.AttachmentProcessor
 import com.example.data.local.MakadonDatabase
 import com.example.data.local.OfflineSyncEngine
+import com.example.data.relay.RelayClient
 import com.example.data.repository.AuthRepository
 import com.example.data.repository.ChatRepository
 import com.example.data.repository.GroupRepository
@@ -121,11 +123,15 @@ class MainActivity : ComponentActivity() {
         val groupRepository = GroupRepository(firestore, dao)
         val attachmentProcessor = AttachmentProcessor(appContext)
         val networkMonitor = NetworkMonitor(appContext)
+        val relayPreferences = RelayPreferences(appContext)
+        val relayClient = RelayClient()
         val offlineSyncEngine = OfflineSyncEngine(
             dao = dao,
             chatRepository = chatRepository,
             groupRepository = groupRepository,
             networkMonitor = networkMonitor,
+            relayClient = relayClient,
+            relayPreferences = relayPreferences,
         ).also { it.startAutoSync() }
         val themePreferences = ThemePreferences(appContext)
 
@@ -143,6 +149,8 @@ class MainActivity : ComponentActivity() {
                     attachmentProcessor = attachmentProcessor,
                     networkMonitor = networkMonitor,
                     themePreferences = themePreferences,
+                    relayPreferences = relayPreferences,
+                    relayClient = relayClient,
                     compactBubbles = compactBubbles,
                     pendingChatRoute = pendingChatRoute,
                     onConsumePendingChat = { pendingChatRoute = null },
@@ -195,6 +203,8 @@ private fun MakadonRootApp(
     attachmentProcessor: AttachmentProcessor,
     networkMonitor: NetworkMonitor,
     themePreferences: ThemePreferences,
+    relayPreferences: RelayPreferences,
+    relayClient: RelayClient,
     compactBubbles: Boolean,
     pendingChatRoute: ChatRouteArgs?,
     onConsumePendingChat: () -> Unit,
@@ -221,6 +231,8 @@ private fun MakadonRootApp(
                 attachmentProcessor = attachmentProcessor,
                 networkMonitor = networkMonitor,
                 themePreferences = themePreferences,
+                relayPreferences = relayPreferences,
+                relayClient = relayClient,
                 compactBubbles = compactBubbles,
                 pendingChatRoute = pendingChatRoute,
                 onConsumePendingChat = onConsumePendingChat,
@@ -241,6 +253,8 @@ private fun AuthenticatedMessengerShell(
     attachmentProcessor: AttachmentProcessor,
     networkMonitor: NetworkMonitor,
     themePreferences: ThemePreferences,
+    relayPreferences: RelayPreferences,
+    relayClient: RelayClient,
     compactBubbles: Boolean,
     pendingChatRoute: ChatRouteArgs?,
     onConsumePendingChat: () -> Unit,
@@ -338,7 +352,18 @@ private fun AuthenticatedMessengerShell(
     val settingsViewModel: SettingsViewModel = viewModel(
         key = "settings_$currentUserId",
         factory = viewModelFactory {
-            initializer { SettingsViewModel(userRepository, themePreferences, currentUserId) }
+            initializer {
+                SettingsViewModel(
+                    userRepository = userRepository,
+                    themePreferences = themePreferences,
+                    relayPreferences = relayPreferences,
+                    relayClient = relayClient,
+                    relayState = offlineSyncEngine.relayState,
+                    relayAutoStatus = offlineSyncEngine.relayStatusMessage,
+                    onVerifyRelay = { overrideUrl -> offlineSyncEngine.verifyAndActivateRelay(overrideUrl) },
+                    currentUserId = currentUserId,
+                )
+            }
         },
     )
 

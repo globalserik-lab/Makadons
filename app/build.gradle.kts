@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.makadon.kxmrzt"
     minSdk = 24
     targetSdk = 37
-    versionCode = 2
-    versionName = "0.2.0"
+    versionCode = 4
+    versionName = "0.2.2"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -119,7 +119,7 @@ dependencies {
   implementation(libs.kotlinx.coroutines.core)
   // implementation(libs.logging.interceptor)
   // implementation(libs.moshi.kotlin)
-  // implementation(libs.okhttp)
+  implementation(libs.okhttp)
   // implementation(libs.play.services.location)
   // implementation(libs.retrofit)
   testImplementation(libs.androidx.compose.ui.test.junit4)
